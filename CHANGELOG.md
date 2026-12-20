@@ -12,6 +12,14 @@
   request used to fail the leg before any scenario ran: 3 of the 10
   nightlies up to 2026-12-20 went red that way on unchanged code.
 
+### Documentation
+
+* `CONTRIBUTING.md`'s changelog rule names a heading for each kind of
+  change: `### Bug fixes` / `### Improvements`, `### Testing & CI`,
+  `### Dependencies` and `### Documentation`. It named only the first
+  two, which no 1.x section has used. `COMPATIBILITY.md`'s list of
+  the dockerised fixture's files names `bin/pull` too.
+
 ## 1.0.2 — 2026-10-23
 
 Release-tooling fix only: no library code changes since 1.0.1.
