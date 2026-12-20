@@ -105,7 +105,7 @@ without a major bump:
   `phpstan.neon.dist`, `infection.json5`, `.php-cs-fixer.dist.php`).
 - The Behat suite's step definitions and feature files.
 - The dockerised SFTP fixture (`tests/functional/docker-compose.yml`,
-  `bin/up`, `bin/down`).
+  `bin/pull`, `bin/up`, `bin/down`).
 - Internal helper methods on `SftpClient` (`doConnect`, `doUpload`,
   `retry`, `cleanupPartial`, etc.) even though they're not strictly
   `private`-prefixed by visibility.

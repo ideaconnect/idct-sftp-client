@@ -84,8 +84,13 @@ The PR template covers this; quick version:
 3. Coverage stays at 100% line on `src/` (`composer test` reports it).
 4. Mutation gates still pass (`composer infection`).
 5. `CHANGELOG.md` has an entry under `## Unreleased` describing the
-   change. Group it under an existing P-section if relevant, else add
-   a `### Improvements` / `### Bug fixes` heading.
+   change. Group it under an existing P-section if relevant, else
+   under the section's heading for its kind of change, and add that
+   heading when the section does not have it yet:
+   - `### Bug fixes` and `### Improvements` for library changes
+   - `### Testing & CI` for CI, tests and fixtures
+   - `### Dependencies` for dependency updates
+   - `### Documentation` for changes to docs only
 6. Anything that touches the public surface (interfaces, exception
    names, method signatures, error message text in user-visible
    contexts) is reflected in [COMPATIBILITY.md](COMPATIBILITY.md)'s
