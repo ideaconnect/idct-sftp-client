@@ -178,7 +178,12 @@ jobs:
         # services first and `--wait` for them; then start s3-init
         # and block on its successful completion via `docker compose
         # wait`, which returns the container's exit code.
+        # The images are pulled first, with a bounded retry (see
+        # tests/functional/bin/pull): ghcr.io throttles anonymous pulls,
+        # and one throttled request used to fail the whole leg. `up`
+        # then finds every image present and pulls nothing.
         run: |
+          tests/functional/bin/pull sftp openssh s3 toxiproxy s3-init
           docker compose -f tests/functional/docker-compose.yml up -d --wait sftp openssh s3 toxiproxy
           docker compose -f tests/functional/docker-compose.yml up -d s3-init
           docker compose -f tests/functional/docker-compose.yml wait s3-init

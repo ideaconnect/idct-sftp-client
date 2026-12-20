@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Pull the fixture images one service at a time, each with a bounded retry,
+# so that a short registry throttle (ghcr.io answers anonymous pulls with
+# HTTP 429 at busy hours) does not fail the functional suite before it
+# starts. An image that is pulled is not requested again. Pass service
+# names to limit the pull (default: every service). `up` then starts from
+# the local images: the default pull_policy (`missing`) pulls nothing again.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+# One throttled window in CI lasted more than 30 s, hence the long tail.
+pauses=(10 30 60)
+attempts=$((${#pauses[@]} + 1))
+
+if (($# == 0)); then
+  services=$(docker compose config --services)
+  # shellcheck disable=SC2086 # service names hold no whitespace
+  set -- $services
+fi
+
+pull() {
+  local service=$1 attempt=1
+  until docker compose pull "$service"; do
+    if ((attempt == attempts)); then
+      echo "::error::Pulling the ${service} image failed ${attempts} times; the registry's last error is above."
+      return 1
+    fi
+    echo "::warning::Pulling the ${service} image failed (attempt ${attempt} of ${attempts}); retrying in ${pauses[attempt - 1]} s."
+    sleep "${pauses[attempt - 1]}"
+    attempt=$((attempt + 1))
+  done
+}
+
+for service in "$@"; do
+  pull "$service"
+done
