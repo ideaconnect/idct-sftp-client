@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Testing & CI
+
+* Functional CI legs pull the fixture images before starting them, one
+  image at a time with up to four attempts 10, 30 and 60 s apart
+  (`tests/functional/bin/pull`; each failed attempt is a warning in the
+  log). ghcr.io, which also serves `lscr.io/linuxserver/openssh-server`,
+  throttles anonymous pulls at busy hours, and a single throttled
+  request used to fail the leg before any scenario ran: 3 of the 10
+  nightlies up to 2026-12-20 went red that way on unchanged code.
+
 ## 1.0.2 — 2026-10-23
 
 Release-tooling fix only: no library code changes since 1.0.1.
