@@ -52,7 +52,8 @@ The 0.x line was a thin wrapper around `ext-ssh2` with bare `\Exception`
 throws, untyped state, and a `close()` that ran `ssh2_exec($conn, 'logout')`
 (never disconnected; leaked the channel). 1.0 was a ground-up rewrite —
 typed exceptions, PHP 8.2+, `ext-ssh2 >= 1.4`, full test coverage —
-documented in [CHANGELOG.md](CHANGELOG.md) under "1.0.0 — 2026-05-17".
+documented in the 1.0.0 notes of [CHANGELOG.md](CHANGELOG.md), section
+[Original modernization pass (2026-05-17)](CHANGELOG.md#original-modernization-pass-2026-05-17).
 
 ### Four reality checks worth knowing before touching the ext-ssh2 layer
 
@@ -89,7 +90,7 @@ composer cs-fix                      # apply CS fixes
 composer stan                        # phpstan level max on src/
 composer test                        # phpunit (100% line coverage gate)
 tests/functional/bin/up              # start dockerised SFTP fixture
-composer behat                       # 12 scenarios against the fixture
+composer behat                       # Behat suite, skips @needs-shell
 tests/functional/bin/down            # stop + remove fixture
 ```
 
@@ -213,20 +214,21 @@ extraction has become worth the abstraction cost.
 src/
 ├── Auth/            AuthMode, Credentials, CredentialsInterface,
 │                    AuthFailureRateLimiter, CredentialsLoaderInterface,
-│                    StaticCredentialsLoader
+│                    StaticCredentialsLoader, AuthDispatcher
 ├── Checksum/        RemoteHasherInterface, ShellSumRemoteHasher,
 │                    RedownloadRemoteHasher
 ├── Directory/       ConflictPolicy, DirectoryFailure, DownloadResult,
 │                    EntryType, RemoteEntry, SymlinkPolicy, UploadResult
 ├── HostKey/         FingerprintAlgorithm, FingerprintEncoding
-├── KnownHosts/      KnownHostsFile, HostKeyDecision, UnknownHostPolicy
+├── KnownHosts/      KnownHostsFile, HostKeyDecision, UnknownHostPolicy,
+│                    HostKeyVerifier, HostKeyVerification
 ├── Path/            PathValidator
 ├── Progress/        ProgressListenerInterface
 ├── Retry/           RetryPolicyInterface, ExponentialBackoffRetryPolicy,
-│                    NoRetryPolicy
+│                    NoRetryPolicy, RetryClassifier
 ├── Security/        SecurityProfile
 ├── Ssh2/            Ssh2Functions, Ssh2FunctionsInterface
-├── Transfer/        StreamCopier (and future collaborators)
+├── Transfer/        StreamCopier, TcpProbe (and future collaborators)
 ├── Exception/       single-root hierarchy (SshException + 6 leaves)
 ├── SftpClient.php   (public façade + lifecycle + retry loop)
 └── SftpClientInterface.php
@@ -235,17 +237,17 @@ src/
 | Path | What |
 |------|------|
 | [`src/SftpClientInterface.php`](src/SftpClientInterface.php) | Public contract for the client. Lives alongside the implementation — no separate contracts package (that was tried in an earlier P1 revision and reverted as overkill for a single-purpose library). |
-| [`src/SftpClient.php`](src/SftpClient.php) | Main implementation. Owns auth dispatch (the match on `AuthMode`) — `Credentials` is pure data. Wraps connect/upload/download/scp* in a `RetryPolicyInterface`. |
+| [`src/SftpClient.php`](src/SftpClient.php) | Main implementation. Hands authentication to `Auth\AuthDispatcher` and keeps its side effects (rate limiter, logging, `AuthenticationException`) — `Credentials` is pure data. Wraps connect/upload/download/scp* in a `RetryPolicyInterface`. |
 | [`src/Auth/`](src/Auth/) | Authentication domain: the `AuthMode` enum, `CredentialsInterface` (implement to plug Vault / Secrets Manager), `Credentials` (default immutable value object via named factories). |
 | [`src/HostKey/`](src/HostKey/) | Host-key fingerprint verification: `FingerprintAlgorithm` + `FingerprintEncoding` enums, integer-backed to mirror ext-ssh2's `SSH2_FINGERPRINT_*` bits. |
 | [`src/Retry/`](src/Retry/) | Retry strategy: `RetryPolicyInterface` + two stock implementations (`ExponentialBackoffRetryPolicy`, `NoRetryPolicy`). |
 | [`src/Path/`](src/Path/) | Path safety: `PathValidator` (also reused by consumers to validate untrusted input upstream). |
-| [`src/Progress/`](src/Progress/) | `ProgressListenerInterface` (unwired pending P6). |
+| [`src/Progress/`](src/Progress/) | `ProgressListenerInterface`: progress callbacks for SFTP transfers, passed as the optional `$progress` argument (P6). SCP transfers take none. |
 | [`src/Ssh2/`](src/Ssh2/) | ext-ssh2 boundary: `Ssh2FunctionsInterface` is the test seam; `Ssh2Functions` is the only file in the codebase that touches ext-ssh2 directly. |
 | [`src/Exception/`](src/Exception/) | Single concrete hierarchy. Every library exception extends [`SshException`](src/Exception/SshException.php), so `catch (SshException $e)` catches anything this library throws. No marker interfaces — narrow with the concrete leaves (`AuthenticationException`, `ConfigurationException`, `ConnectionException`, `RemoteFilesystemException`, `TransferException`, `InvalidPathException`) when you need to react differently to different failures. Kept flat (not distributed under each domain) so the single-root hierarchy is visible at a glance. |
 | [`tests/unit/SftpClientTest.php`](tests/unit/SftpClientTest.php) | Main test class (mocks adapter, uses `FakeSftpStreamWrapper`). |
 | [`tests/functional/`](tests/functional/) | Behat suite + docker fixture. |
-| [`CHANGELOG.md`](CHANGELOG.md) | Per-version history (what 1.0 changed, what each 1.1 phase shipped, deltas vs. the original plan). |
+| [`CHANGELOG.md`](CHANGELOG.md) | Per-version history (what 1.0 changed, what each phase P1–P11 shipped in 1.0.0, deltas vs. the original plan). |
 | [`SECURITY.md`](SECURITY.md) | Disclosure policy, supported-version matrix, hardening already in place. |
 | [`COMPATIBILITY.md`](COMPATIBILITY.md) | SemVer policy (covered surface vs. internal, deprecation policy). |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Local dev setup, test layers, PR checklist. |

@@ -19,6 +19,11 @@
   `### Dependencies` and `### Documentation`. It named only the first
   two, which no 1.x section has used. `COMPATIBILITY.md`'s list of
   the dockerised fixture's files names `bin/pull` too.
+* `AGENTS.md` matches the tree and this changelog again: it links the
+  "Original modernization pass" section, describes `src/Progress/` and
+  this file as they are since 1.0.0, says that `SftpClient` hands
+  authentication to `AuthDispatcher`, lists the collaborator classes
+  in its source layout and gives no Behat scenario count.
 
 ## 1.0.2 — 2026-10-23
 
