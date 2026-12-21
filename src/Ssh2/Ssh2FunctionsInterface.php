@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace IDCT\Networking\Ssh\Ssh2;
 
+use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
+use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
+
 /**
  * Thin seam over the procedural ext-ssh2 API.
  *
  * Lets the rest of the library call typed methods, and lets unit tests mock
  * every call without loading ext-ssh2. Implementations must NOT add behaviour
- * beyond one-to-one delegation to the underlying ssh2_* function.
+ * beyond one-to-one delegation to the underlying ssh2_* function. The two
+ * exceptions only translate to ext-ssh2's own values: {@see fingerprintFlags()}
+ * and {@see sftpStreamUri()}.
  *
  * ## A note on session/sftp handle types
  *
@@ -42,7 +47,19 @@ interface Ssh2FunctionsInterface
      */
     public function connect(string $host, int $port, ?array $methods = null, ?array $callbacks = null): mixed;
 
-    /** @param resource $session */
+    /**
+     * The `$flags` argument of `ssh2_fingerprint()` for an algorithm and an
+     * encoding, or `null` when the loaded ext-ssh2 cannot compute that
+     * algorithm. SHA-256 needs ext-ssh2 1.6.1 or later
+     * (`SSH2_FINGERPRINT_SHA256`); older releases have no SHA-256 flag, and
+     * the bit the enum's value would set means "raw output" to them.
+     */
+    public function fingerprintFlags(FingerprintAlgorithm $algorithm, FingerprintEncoding $encoding): ?int;
+
+    /**
+     * @param resource $session
+     * @param int $flags as returned by {@see fingerprintFlags()}
+     */
     public function fingerprint(mixed $session, int $flags): string|false;
 
     /** @param resource $session */

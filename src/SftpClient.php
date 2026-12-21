@@ -147,11 +147,15 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** TCP probe timeout from the last connect(); `null` means no pre-probe. */
     private ?int $timeoutSeconds = null;
 
-    /** Expected host-key fingerprint to match against on connect; `null` skips the check. */
+    /**
+     * Expected host-key digest to match against on connect, normalised by
+     * {@see normaliseExpectedFingerprint()} (lowercase hex for `Hex`, the
+     * bytes as given for `Raw`); `null` skips the check.
+     */
     private ?string $expectedFingerprint = null;
 
-    /** Algorithm used to compute `$expectedFingerprint`. */
-    private FingerprintAlgorithm $fingerprintAlgorithm = FingerprintAlgorithm::Sha256;
+    /** `ssh2_fingerprint()` flags for `$expectedFingerprint`, from {@see Ssh2FunctionsInterface::fingerprintFlags()}. */
+    private int $fingerprintFlags = 0;
 
     /** Encoding (hex / raw) `$expectedFingerprint` is given in. */
     private FingerprintEncoding $fingerprintEncoding = FingerprintEncoding::Hex;
@@ -445,6 +449,28 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             );
         }
 
+        // A pin is checked here, before the retry loop and before any session
+        // is opened: neither a missing SHA-256 flag nor a malformed pin can be
+        // fixed by retrying, and ConfigurationException is never retried.
+        $fingerprintFlags = 0;
+        if ($expectedFingerprint !== null) {
+            $flags = $this->ssh2->fingerprintFlags($fingerprintAlgorithm, $fingerprintEncoding);
+            if ($flags === null) {
+                throw new ConfigurationException(\sprintf(
+                    'FingerprintAlgorithm::%s is not available with the loaded ext-ssh2: SHA-256 host key '
+                    . 'fingerprints need ext-ssh2 1.6.1 or later. Upgrade ext-ssh2, or pin the SHA-1 '
+                    . 'fingerprint with FingerprintAlgorithm::Sha1.',
+                    $fingerprintAlgorithm->name,
+                ));
+            }
+            $fingerprintFlags = $flags;
+            $expectedFingerprint = self::normaliseExpectedFingerprint(
+                $expectedFingerprint,
+                $fingerprintAlgorithm,
+                $fingerprintEncoding,
+            );
+        }
+
         // Open the per-connection log scope ONCE; retries reuse the same id
         // so a single aggregator query sees the whole attempt sequence.
         $this->correlationId = bin2hex(random_bytes(8));
@@ -452,7 +478,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $this->port = $port;
         $this->timeoutSeconds = $timeoutSeconds;
         $this->expectedFingerprint = $expectedFingerprint;
-        $this->fingerprintAlgorithm = $fingerprintAlgorithm;
+        $this->fingerprintFlags = $fingerprintFlags;
         $this->fingerprintEncoding = $fingerprintEncoding;
         $this->knownHostsFile = $knownHostsFile;
         $this->onUnknownHost = $onUnknownHost;
@@ -505,10 +531,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         }
 
         if ($this->expectedFingerprint !== null) {
-            $actual = $this->ssh2->fingerprint(
-                $session,
-                $this->fingerprintAlgorithm->value | $this->fingerprintEncoding->value,
-            );
+            $actual = $this->ssh2->fingerprint($session, $this->fingerprintFlags);
             if ($actual === false) {
                 $this->ssh2->disconnect($session);
                 $this->log('error', 'Host key fingerprint unreadable');
@@ -519,19 +542,27 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     $port,
                 ));
             }
-            if (! hash_equals(strtolower($this->expectedFingerprint), strtolower($actual))) {
+            // ext-ssh2 writes hex in upper case; raw digests compare as bytes.
+            $raw = $this->fingerprintEncoding === FingerprintEncoding::Raw;
+            if (! $raw) {
+                $actual = strtolower($actual);
+            }
+            if (! hash_equals($this->expectedFingerprint, $actual)) {
                 $this->ssh2->disconnect($session);
+                // Only hex reaches the log and the message: a raw digest is binary.
+                $expectedHex = $raw ? bin2hex($this->expectedFingerprint) : $this->expectedFingerprint;
+                $actualHex = $raw ? bin2hex($actual) : $actual;
                 $this->log('error', 'Host key fingerprint mismatch', [
-                    'expected' => $this->expectedFingerprint,
-                    'actual' => $actual,
+                    'expected' => $expectedHex,
+                    'actual' => $actualHex,
                 ]);
 
                 throw new ConnectionException(\sprintf(
                     'Host key fingerprint mismatch for %s:%d (expected %s, got %s).',
                     $host,
                     $port,
-                    $this->expectedFingerprint,
-                    $actual,
+                    $expectedHex,
+                    $actualHex,
                 ));
             }
         }
@@ -556,6 +587,75 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $this->log('info', 'SSH connect ok');
 
         return true;
+    }
+
+    /**
+     * Check the shape of an `expectedFingerprint` and bring it to the form
+     * {@see doConnect()} compares:
+     *
+     *  - `Hex`: letter case does not matter, and `:` separators and one
+     *    leading label of the chosen algorithm (`MD5:`, `SHA1:`, `SHA256:`)
+     *    are dropped. What is left must be exactly 32, 40 or 64 hex digits
+     *    (MD5, SHA-1, SHA-256). Returned in lower case.
+     *  - `Raw`: exactly 16, 20 or 32 bytes, returned as given (compared byte
+     *    for byte, no case folding).
+     *
+     * OpenSSH's own `SHA256:<base64>` form (`ssh-keygen -l`) is not hex and
+     * is refused with a message that says so.
+     *
+     * @throws ConfigurationException a pin of any other shape
+     */
+    private static function normaliseExpectedFingerprint(
+        string $pin,
+        FingerprintAlgorithm $algorithm,
+        FingerprintEncoding $encoding,
+    ): string {
+        [$bytes, $label] = match ($algorithm) {
+            FingerprintAlgorithm::Md5 => [16, 'MD5:'],
+            FingerprintAlgorithm::Sha1 => [20, 'SHA1:'],
+            FingerprintAlgorithm::Sha256 => [32, 'SHA256:'],
+        };
+
+        if ($encoding === FingerprintEncoding::Raw) {
+            if (\strlen($pin) !== $bytes) {
+                throw new ConfigurationException(\sprintf(
+                    'A raw %s host key fingerprint (FingerprintEncoding::Raw) is %d bytes; the expected fingerprint is %d.',
+                    $algorithm->name,
+                    $bytes,
+                    \strlen($pin),
+                ));
+            }
+
+            return $pin;
+        }
+
+        $unlabelled = stripos($pin, $label) === 0 ? substr($pin, \strlen($label)) : $pin;
+        $hex = strtolower(str_replace(':', '', $unlabelled));
+        if (preg_match('/\A[0-9a-f]{' . 2 * $bytes . '}\z/', $hex) === 1) {
+            return $hex;
+        }
+
+        $decoded = base64_decode($unlabelled, true);
+        if ($decoded !== false && \strlen($decoded) === $bytes) {
+            throw new ConfigurationException(\sprintf(
+                'The expected %s host key fingerprint is in the base64 form OpenSSH prints ("%s..." from ssh-keygen -l); '
+                . 'pass the %d hex digits of the digest instead.',
+                $algorithm->name,
+                $label,
+                2 * $bytes,
+            ));
+        }
+
+        throw new ConfigurationException(\sprintf(
+            'The expected %s host key fingerprint (FingerprintEncoding::Hex) must be %d hex digits '
+            . '(":" separators and a leading "%s" label are allowed); %s.',
+            $algorithm->name,
+            2 * $bytes,
+            $label,
+            preg_match('/\A[0-9a-f]*\z/', $hex) === 1
+                ? \sprintf('the given one has %d', \strlen($hex))
+                : 'the given one holds characters that are not hex digits',
+        ));
     }
 
     /** {@inheritDoc} */

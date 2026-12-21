@@ -19,9 +19,9 @@ use IDCT\Networking\Ssh\Exception\ConfigurationException;
  *
  * ## Why SHA-1 rather than SHA-256
  *
- * libssh2's `SSH2_FINGERPRINT_SHA256` constant is only defined in newer
- * builds (libssh2 1.9+). The library ships against `ext-ssh2 >= 1.4` so we
- * fall back to SHA-1, which has been in libssh2 since 0.x and is still
+ * ext-ssh2's `SSH2_FINGERPRINT_SHA256` flag only exists from ext-ssh2
+ * 1.6.1 on. The library ships against `ext-ssh2 >= 1.4`, so we use SHA-1,
+ * which every supported release computes and which is still
  * acceptable for fingerprint comparison (no practical preimage attack on
  * an arbitrary 256-bit SSH key blob). Standard OpenSSH known_hosts entries
  * store the full key blob, so when we read one we compute SHA-1 of the
@@ -180,8 +180,8 @@ final class KnownHostsFile
     }
 
     /**
-     * Derive the entry's lowercase-hex SHA-256 fingerprint for comparison.
-     * For standard `ssh-*` / `ecdsa-*` entries this is sha256(base64-decoded keydata).
+     * Derive the entry's lowercase-hex SHA-1 fingerprint for comparison.
+     * For standard `ssh-*` / `ecdsa-*` entries this is sha1(base64-decoded keydata).
      * For our custom `sha1-fpr` entries the keydata IS the hex fingerprint.
      *
      * @param ParsedEntry $entry

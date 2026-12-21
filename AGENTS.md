@@ -242,7 +242,7 @@ src/
 | [`src/SftpClientInterface.php`](src/SftpClientInterface.php) | Public contract for the client. Lives alongside the implementation — no separate contracts package (that was tried in an earlier P1 revision and reverted as overkill for a single-purpose library). |
 | [`src/SftpClient.php`](src/SftpClient.php) | Main implementation. Hands authentication to `Auth\AuthDispatcher` and keeps its side effects (rate limiter, logging, `AuthenticationException`) — `Credentials` is pure data. Wraps connect/upload/download/scp* in a `RetryPolicyInterface`. |
 | [`src/Auth/`](src/Auth/) | Authentication domain: the `AuthMode` enum, `CredentialsInterface` (implement to plug Vault / Secrets Manager), `Credentials` (default immutable value object via named factories). |
-| [`src/HostKey/`](src/HostKey/) | Host-key fingerprint verification: `FingerprintAlgorithm` + `FingerprintEncoding` enums, integer-backed to mirror ext-ssh2's `SSH2_FINGERPRINT_*` bits. |
+| [`src/HostKey/`](src/HostKey/) | Host-key fingerprint verification: `FingerprintAlgorithm` + `FingerprintEncoding` enums. Their integer values are stable identifiers, not ext-ssh2 flags: `Ssh2FunctionsInterface::fingerprintFlags()` maps them to `ssh2_fingerprint()`'s bits (SHA-256 is `4` and needs ext-ssh2 1.6.1; `2` is `SSH2_FINGERPRINT_RAW`). |
 | [`src/Retry/`](src/Retry/) | Retry strategy: `RetryPolicyInterface` + two stock implementations (`ExponentialBackoffRetryPolicy`, `NoRetryPolicy`). |
 | [`src/Path/`](src/Path/) | Path safety: `PathValidator` (also reused by consumers to validate untrusted input upstream). |
 | [`src/Progress/`](src/Progress/) | `ProgressListenerInterface`: progress callbacks for SFTP transfers, passed as the optional `$progress` argument (P6). SCP transfers take none. |

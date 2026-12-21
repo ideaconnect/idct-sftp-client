@@ -20,6 +20,8 @@ require __DIR__ . '/_bootstrap.php';
 
 use IDCT\Networking\Ssh\Auth\Credentials;
 use IDCT\Networking\Ssh\Exception\SshException;
+use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
+use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2Functions;
@@ -56,6 +58,8 @@ $transientRename = new class (new Ssh2Functions()) implements Ssh2FunctionsInter
 
     public function connect(string $host, int $port, ?array $methods = null, ?array $callbacks = null): mixed
     { return $this->inner->connect($host, $port, $methods, $callbacks); }
+    public function fingerprintFlags(FingerprintAlgorithm $algorithm, FingerprintEncoding $encoding): ?int
+    { return $this->inner->fingerprintFlags($algorithm, $encoding); }
     public function fingerprint(mixed $session, int $flags): string|false
     { return $this->inner->fingerprint($session, $flags); }
     public function authNone(mixed $session, string $username): bool
@@ -70,6 +74,7 @@ $transientRename = new class (new Ssh2Functions()) implements Ssh2FunctionsInter
     { return $this->inner->sftpMkdir($sftp, $path, $mode, $recursive); }
     public function sftpRmdir(mixed $sftp, string $path): bool { return $this->inner->sftpRmdir($sftp, $path); }
     public function sftpUnlink(mixed $sftp, string $path): bool { return $this->inner->sftpUnlink($sftp, $path); }
+    public function sftpRealpath(mixed $sftp, string $path): string|false { return $this->inner->sftpRealpath($sftp, $path); }
     public function scpRecv(mixed $session, string $remotePath, string $localPath): bool
     { return $this->inner->scpRecv($session, $remotePath, $localPath); }
     public function scpSend(mixed $session, string $localPath, string $remotePath, int $mode): bool

@@ -16,5 +16,13 @@ Feature: Connecting to an SFTP server
     Then the connection succeeds
 
   Scenario: Host-key fingerprint mismatch aborts the connection
-    When I connect requiring fingerprint "00112233445566778899aabbccddeeff"
+    When I connect requiring the SHA-1 fingerprint "00112233445566778899aabbccddeeff00112233"
     Then the connection fails with a fingerprint mismatch
+
+  Scenario: Pinning the server's real SHA-1 fingerprint, upper case with colons, connects
+    When I connect pinning the server's SHA-1 host key fingerprint in upper case with colons
+    Then the connection succeeds
+
+  Scenario: Pinning the server's real SHA-256 fingerprint with the default algorithm
+    When I connect pinning the server's SHA-256 host key fingerprint with the default algorithm
+    Then the connection succeeds if ext-ssh2 has SHA-256 fingerprints, and otherwise asks for ext-ssh2 1.6.1

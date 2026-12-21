@@ -131,6 +131,12 @@ a MAJOR change. We will not raise it mid-major even to unlock new
 features — those features will be opt-in and gracefully degrade on the
 old floor instead, OR they will ship in the next major.
 
+SHA-256 host-key pinning (`FingerprintAlgorithm::Sha256`, the default
+of `connect()`'s `fingerprintAlgorithm`) needs ext-ssh2 >= 1.6.1, the
+first release with `SSH2_FINGERPRINT_SHA256`. With an older ext-ssh2,
+`connect()` refuses a SHA-256 pin with `ConfigurationException`; the
+floor stays at 1.4, and SHA-1 and MD5 pins work on every release.
+
 ## PHP version floor
 
 Same rule as `ext-ssh2`: the `php` constraint in `composer.json` is

@@ -22,6 +22,7 @@ use IDCT\Networking\Ssh\Directory\RemoteEntry;
 use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
 use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\AuthenticationException;
+use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
 use IDCT\Networking\Ssh\Exception\InvalidPathException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
@@ -32,6 +33,7 @@ use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
 use IDCT\Networking\Ssh\KnownHosts\UnknownHostPolicy;
 use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
+use IDCT\Networking\Ssh\Security\SecurityProfile;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
 use PHPUnit\Framework\Assert;
@@ -211,7 +213,7 @@ final class SftpContext implements Context
         $this->tryConnect();
     }
 
-    #[When('/^I connect requiring fingerprint "([^"]+)"$/')]
+    #[When('/^I connect requiring the SHA-1 fingerprint "([^"]+)"$/')]
     public function iConnectWithFingerprint(string $fingerprint): void
     {
         $this->client = new SftpClient();
@@ -223,12 +225,46 @@ final class SftpContext implements Context
                 $this->port,
                 null,
                 $fingerprint,
-                FingerprintAlgorithm::Sha256,
+                FingerprintAlgorithm::Sha1,
                 FingerprintEncoding::Hex,
             );
         } catch (\Throwable $e) {
             $this->lastError = $e;
         }
+    }
+
+    #[When('/^I connect pinning the server\'s SHA-1 host key fingerprint in upper case with colons$/')]
+    public function iConnectPinningTheServersSha1(): void
+    {
+        $pin = implode(':', str_split(strtoupper(hash('sha1', $this->serverEd25519HostKey())), 2));
+        $this->connectPinning($pin, FingerprintAlgorithm::Sha1);
+    }
+
+    #[When('/^I connect pinning the server\'s SHA-256 host key fingerprint with the default algorithm$/')]
+    public function iConnectPinningTheServersSha256(): void
+    {
+        $this->connectPinning(hash('sha256', $this->serverEd25519HostKey()), null);
+    }
+
+    #[Then('/^the connection succeeds if ext-ssh2 has SHA-256 fingerprints, and otherwise asks for ext-ssh2 1\.6\.1$/')]
+    public function sha256PinConnectsOrAsksForExtSsh2(): void
+    {
+        $version = (string) phpversion('ssh2');
+        if (\defined('SSH2_FINGERPRINT_SHA256')) {
+            echo 'ext-ssh2 ' . $version . ' has SSH2_FINGERPRINT_SHA256: the SHA-256 pin must connect.';
+            $this->connectionSucceeds();
+
+            return;
+        }
+
+        echo 'ext-ssh2 ' . $version . ' has no SSH2_FINGERPRINT_SHA256: the SHA-256 pin must be refused.';
+        Assert::assertInstanceOf(
+            ConfigurationException::class,
+            $this->lastError,
+            'expected a ConfigurationException; got '
+                . ($this->lastError === null ? 'a connection' : $this->lastError::class . ': ' . $this->lastError->getMessage()),
+        );
+        Assert::assertStringContainsString('ext-ssh2 1.6.1', $this->lastError->getMessage());
     }
 
     #[When('/^I upload "([^"]+)" to "([^"]+)"$/')]
@@ -1455,6 +1491,78 @@ final class SftpContext implements Context
         } catch (\Throwable $e) {
             $this->lastError = $e;
         }
+    }
+
+    /**
+     * Connect with an `expectedFingerprint` pin and SecurityProfile::Modern,
+     * whose host-key list is `ssh-ed25519` only: the session then sees the
+     * same key as {@see serverEd25519HostKey()}. `$algorithm` null leaves the
+     * library's default algorithm and encoding.
+     */
+    private function connectPinning(string $pin, ?FingerprintAlgorithm $algorithm): void
+    {
+        $this->client = new SftpClient();
+        $this->client->setCredentials(Credentials::withPassword($this->user, $this->pass));
+
+        try {
+            if ($algorithm === null) {
+                $this->client->connect(
+                    $this->host,
+                    $this->port,
+                    expectedFingerprint: $pin,
+                    securityProfile: SecurityProfile::Modern,
+                );
+            } else {
+                $this->client->connect(
+                    $this->host,
+                    $this->port,
+                    expectedFingerprint: $pin,
+                    fingerprintAlgorithm: $algorithm,
+                    securityProfile: SecurityProfile::Modern,
+                );
+            }
+        } catch (\Throwable $e) {
+            $this->lastError = $e;
+        }
+    }
+
+    /**
+     * The fixture's ed25519 host key blob, read with `ssh-keyscan` (run as an
+     * argument list, no shell) and base64-decoded: the bytes a host key
+     * fingerprint is the digest of.
+     */
+    private function serverEd25519HostKey(): string
+    {
+        $process = proc_open(
+            ['ssh-keyscan', '-t', 'ed25519', '-p', (string) $this->port, $this->host],
+            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+        );
+        if (! \is_resource($process)) {
+            throw new \RuntimeException('Could not start ssh-keyscan.');
+        }
+        $out = (string) stream_get_contents($pipes[1]);
+        $err = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($process);
+
+        foreach (explode("\n", $out) as $line) {
+            $fields = preg_split('/\s+/', trim($line));
+            if ($fields !== false && \count($fields) >= 3 && $fields[1] === 'ssh-ed25519') {
+                $blob = base64_decode($fields[2], true);
+                if ($blob !== false && $blob !== '') {
+                    return $blob;
+                }
+            }
+        }
+
+        throw new \RuntimeException(\sprintf(
+            'ssh-keyscan found no ssh-ed25519 host key at %s:%d (stderr: %s).',
+            $this->host,
+            $this->port,
+            trim($err),
+        ));
     }
 
     private function requireClient(): SftpClient

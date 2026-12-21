@@ -165,6 +165,22 @@ interface SftpClientInterface
     public function getChunkSize(): int;
 
     /**
+     * @param string|null $expectedFingerprint Pin the server's host key: the
+     *     digest of its key blob in `$fingerprintAlgorithm`, checked before
+     *     authentication starts. With {@see FingerprintEncoding::Hex}: 32, 40
+     *     or 64 hex digits (MD5, SHA-1, SHA-256) in any letter case, with
+     *     optional `:` separators and one optional leading label of the
+     *     algorithm (`MD5:`, `SHA1:`, `SHA256:`). With
+     *     {@see FingerprintEncoding::Raw}: exactly 16, 20 or 32 bytes,
+     *     compared byte for byte. OpenSSH's `SHA256:<base64>` form
+     *     (`ssh-keygen -l`) is not accepted. A mismatch disconnects and raises
+     *     {@see ConnectionException}.
+     * @param FingerprintAlgorithm $fingerprintAlgorithm Hash of `$expectedFingerprint`.
+     *     The default, {@see FingerprintAlgorithm::Sha256}, needs ext-ssh2
+     *     1.6.1 or later; with an older ext-ssh2 a SHA-256 pin raises
+     *     {@see ConfigurationException} before any session is opened (pin
+     *     with {@see FingerprintAlgorithm::Sha1} there).
+     * @param FingerprintEncoding $fingerprintEncoding Encoding of `$expectedFingerprint`.
      * @param string|null $knownHostsFile When set, the server's host key is
      *     verified against this file (OpenSSH `known_hosts` format, plus the
      *     library's own `sha1-fpr` TOFU entries). Mismatch always raises
@@ -179,8 +195,10 @@ interface SftpClientInterface
      *     post-2014 algorithms; {@see SecurityProfile::Legacy} permits weak
      *     algorithms (logged at notice level).
      *
-     * @throws ConfigurationException credentials not set, fingerprint mismatch
-     * @throws ConnectionException tcp/handshake failure, known-hosts mismatch, unknown host under Reject policy
+     * @throws ConfigurationException credentials not set, a pin of the wrong shape,
+     *     an algorithm the loaded ext-ssh2 cannot compute
+     * @throws ConnectionException tcp/handshake failure, fingerprint mismatch, known-hosts mismatch,
+     *     unknown host under Reject policy
      * @throws AuthenticationException auth rejected
      */
     public function connect(
