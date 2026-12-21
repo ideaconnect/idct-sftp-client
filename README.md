@@ -403,12 +403,17 @@ chunk size (`setChunkSize(int $bytes)`).
 A retry ([§ Retry policy](#retry-policy)) starts again where the stream
 was when the call began: the client seeks it back to that position, so
 an upload sends the whole source and a download writes the file into
-the sink once. A stream that cannot seek back (an HTTP or S3 body, a
-pipe, a socket) is not retried once the failed attempt read a byte from
-it (`uploadStream`) or wrote one to it (`downloadStream`): the call
-throws that attempt's exception, as with `NoRetryPolicy`. A failure
-before the first byte moved, such as a remote file that would not open,
-is still retried.
+the sink once. A stream that cannot seek back is not retried once the
+failed attempt read a byte from it (`uploadStream`) or wrote one to it
+(`downloadStream`): the call throws that attempt's exception, as with
+`NoRetryPolicy`. Such streams are HTTP or S3 bodies, sockets, and
+download sinks opened in append mode (`'a'`, `'a+'`), which write at
+their end wherever they were sought to. A pipe (`STDIN` or `STDOUT`
+connected to a shell pipe, a FIFO, a `proc_open()` pipe) has no
+position in PHP (`ftell()` is false), so it is not retried once the
+copy reached it, even before its first byte. A failure before the copy
+began, such as a remote file that would not open, is retried for every
+stream.
 
 The plan's S3-from-AWS-SDK shape is the same as the HTTP `fopen` above
 once you've called `\Aws\S3\S3Client::getObject(...)->get('Body')->detach()`
@@ -560,7 +565,8 @@ The retry helper:
 5. Seeks the caller's stream of `uploadStream()` / `downloadStream()`
    back to where it was when the call began before each retry, and
    does not retry a stream that cannot seek back once the failed
-   attempt moved it: the attempt's exception is propagated
+   attempt moved it (a pipe: once the copy reached it): the attempt's
+   exception is propagated
    ([§ Streaming uploads / downloads](#streaming-uploads--downloads-incl-s3-sources)).
 
 `SftpClient::ping(): bool` is also exposed as a cheap keepalive (it

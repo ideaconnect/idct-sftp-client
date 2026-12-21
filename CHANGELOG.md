@@ -177,16 +177,28 @@
   attempt had already written into the sink. Both returned normally.
   - Who sees a change: callers of `uploadStream()` or `downloadStream()`
     with the default retry policy (or any policy that retries) whose
-    copy failed in the middle. A seekable stream (a file, `php://memory`,
-    `php://temp`) is now sought back to its start position and sent
-    again from there; until now it went out truncated (upload) or twice
+    copy failed in the middle. A seekable stream (`php://memory`,
+    `php://temp`, a file, unless it is a download sink opened in append
+    mode) is now sought back to its start position and sent again from
+    there; until now it went out truncated (upload) or twice
     (download), and the call returned normally.
-  - A stream that cannot seek back (HTTP or S3 bodies, pipes, sockets)
-    is no longer retried once the failed attempt read a byte from it
+  - A stream that cannot seek back (HTTP or S3 bodies, sockets) is no
+    longer retried once the failed attempt read a byte from it
     (upload) or wrote one to it (download): the call throws that
-    attempt's exception, the same one `NoRetryPolicy` gives. A failure
-    before any byte moved (a remote file that would not open) is still
-    retried.
+    attempt's exception, the same one `NoRetryPolicy` gives.
+  - A download sink opened in append mode (`'a'`, `'a+'`) is not
+    retried once the failed attempt wrote a byte to it either:
+    `fseek()` succeeds on it, but every write goes to its end, so a
+    retry used to append the whole file after the failed attempt's
+    bytes. An upload source opened `'a+'` reads and seeks normally and
+    is retried from its start.
+  - A pipe (`STDIN` or `STDOUT` connected to a shell pipe, a FIFO, a
+    `proc_open()` pipe) has no position in PHP (`ftell()` is false on
+    it), so it is not retried once an attempt's copy reached it, even
+    before a byte moved. Until now such a retry went on from where the
+    failed attempt had left the pipe.
+  - A failure before the copy began (a remote file that would not
+    open) is still retried, for every stream, pipes included.
   - `uploadStream()` callers who pass `$expectedSize` got a non-retryable
     `Stream length mismatch` after such a retry. A seekable stream now
     arrives whole; one that cannot seek back fails with the attempt's

@@ -379,10 +379,13 @@ interface SftpClientInterface
      *
      * A retry starts again where `$stream` was when the call began: the
      * client seeks it back to that position. A stream that cannot seek
-     * back (an HTTP or S3 body, a pipe, a socket) is not retried once the
-     * failed attempt read a byte from it; the caller gets that attempt's
-     * exception, as with {@see \IDCT\Networking\Ssh\Retry\NoRetryPolicy}.
-     * A failure before the first byte was read is retried as before.
+     * back (an HTTP or S3 body, a socket) is not retried once the
+     * failed attempt read a byte from it, and a pipe (`ftell()` is false
+     * on it: `STDIN` behind a shell pipe, a FIFO) is not retried once
+     * the copy reached it; the caller gets that attempt's exception, as
+     * with {@see \IDCT\Networking\Ssh\Retry\NoRetryPolicy}. A failure
+     * before the copy began, such as a remote file that would not open,
+     * is retried as before.
      *
      * @param resource $stream
      * @throws TransferException stream copy / open / rename failed
@@ -401,11 +404,15 @@ interface SftpClientInterface
      *
      * A retry starts again where `$stream` was when the call began: the
      * client seeks it back to that position, so the sink holds the file
-     * once. A stream that cannot seek back (a pipe, a socket) is not
-     * retried once the failed attempt wrote a byte to it; the caller gets
+     * once. A sink that cannot seek back (a socket, or a stream opened in
+     * append mode, `'a'` or `'a+'`, which writes at its end after any
+     * seek) is not retried once the failed attempt wrote a byte to it,
+     * and a pipe (`ftell()` is false on it: `STDOUT` into a shell pipe,
+     * a FIFO) is not retried once the copy reached it; the caller gets
      * that attempt's exception, as with
-     * {@see \IDCT\Networking\Ssh\Retry\NoRetryPolicy}. A failure before the
-     * first byte was written is retried as before.
+     * {@see \IDCT\Networking\Ssh\Retry\NoRetryPolicy}. A failure before
+     * the copy began, such as a remote file that would not open, is
+     * retried as before.
      *
      * @param resource $stream
      * @return int<0, max>
