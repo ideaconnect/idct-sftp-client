@@ -98,9 +98,12 @@ interface SftpClientInterface
     public function getLocalPrefix(): string;
 
     /**
-     * Prefix prepended to every REMOTE path passed to transfer / directory
-     * helpers. Absolute paths (those starting with `/`) bypass the prefix.
-     * Pass `''` to disable.
+     * Prefix prepended to the remote path of {@see upload()},
+     * {@see uploadStream()}, {@see resumeUpload()}, {@see scpUpload()},
+     * {@see uploadDirectory()} (its directories, its conflict check and
+     * its files), {@see remove()} and both sides of {@see rename()}.
+     * Every other method takes its remote path as given. Absolute paths
+     * (those starting with `/`) bypass the prefix. Pass `''` to disable.
      */
     public function setRemotePrefix(string $prefix): self;
 
@@ -447,6 +450,11 @@ interface SftpClientInterface
      * `$localDir` is used as given: the local prefix does not apply to it
      * (see {@see setLocalPrefix()}).
      *
+     * @param string $remoteDir Takes the remote prefix the way
+     *        {@see upload()}'s remote name does: the directories, the
+     *        conflict check and the files all go under
+     *        `<prefix>$remoteDir`. An absolute `$remoteDir` (starting
+     *        with `/`) bypasses the prefix.
      * @param ConflictPolicy $onConflict What to do when the remote already
      *        has a file at the target path: `Overwrite` (default; the
      *        file is replaced the way {@see upload()} replaces one, see

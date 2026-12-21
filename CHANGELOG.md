@@ -30,6 +30,30 @@
     [COMPATIBILITY.md](COMPATIBILITY.md)) has a new method,
     `sftpRealpath()`: a custom implementation of that test seam needs it.
 
+* `uploadDirectory()` now creates its directories, and runs its
+  `onConflict` check, under the remote prefix — the same place its files
+  already went (#36). It previously stated and created `$remoteDir` and
+  each subdirectory with the raw, unprefixed path, then handed each file
+  to `upload()`, which added the prefix: every file under a relative,
+  prefixed `$remoteDir` failed to open (its parent directory existed
+  only outside the prefix), and `onConflict: Skip` / `Fail` looked at a
+  file outside the prefix instead of the one about to be written.
+  - Who sees a change: callers of `uploadDirectory()` with
+    `setRemotePrefix()` set and a relative `$remoteDir` see their
+    directories, conflict check and files land together. An absolute
+    `$remoteDir` still bypasses the prefix.
+  - Every caller, with or without a prefix and whatever `$remoteDir`
+    is: a local subdirectory whose name the path rules reject (a CR, an
+    LF, another control character, ...) is no longer created on the
+    server under that name. With `bestEffort` it is one failure for that
+    directory, where each file inside it used to fail on its own.
+    Without `bestEffort` the call throws `InvalidPathException` before
+    its `sftpMkdir()`; for such a directory with no file anywhere under
+    it, the call used to create it and return normally.
+  - `setRemotePrefix()`'s docblock and the README now name the six
+    methods (plus `uploadDirectory()`) the prefix reaches; it never
+    applied to the other twelve.
+
 * Atomic uploads replace an existing file on servers that refuse to
   rename onto one (#34). A stock OpenSSH server refuses a plain SFTP
   rename onto an existing file, and ext-ssh2 cannot send the

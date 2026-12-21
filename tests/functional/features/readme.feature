@@ -103,6 +103,17 @@ Feature: README examples — every documented code sample backed by a scenario
     When I getFileList "idct-rel"
     Then the file list contains exactly: rel.txt
 
+  Scenario: uploadDirectory with a remote prefix makes its directories under the prefix
+    Given the client has remote prefix "/data/sub/"
+    And I have a local directory "ptree" with files:
+      | path       | contents |
+      | top.txt    | top      |
+      | sub/in.txt | in       |
+    When I uploadDirectory "ptree" to "idct-36-tree"
+    Then the upload result reports 2 files and 5 bytes transferred
+    And the remote file "/data/sub/idct-36-tree/sub/in.txt" contains "in"
+    And the remote directory "idct-36-tree" no longer exists
+
   # ─── README § Logging — setLogContext ──────────────────────────────
 
   Scenario: setLogContext merges static fields into every record
