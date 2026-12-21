@@ -791,11 +791,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
             }
 
-            if ($useAtomic && ! $this->ssh2->sftpRename($sftp, $writePath, $finalPath)) {
-                throw new TransferException(
-                    'Failed to copy local stream to remote file: '
-                    . $finalPath . ' (rename of partial ' . $writePath . ' failed)',
-                );
+            if ($useAtomic) {
+                $this->renameIntoPlace($sftp, $writePath, $finalPath);
             }
             // Checksum the file at its FINAL path — atomic rename means
             // the partial path is gone by the time we get here.
@@ -902,11 +899,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 ));
             }
 
-            if ($useAtomic && ! $this->ssh2->sftpRename($sftp, $writePath, $finalPath)) {
-                throw new TransferException(
-                    'Failed to copy local stream to remote file: '
-                    . $finalPath . ' (rename of partial ' . $writePath . ' failed)',
-                );
+            if ($useAtomic) {
+                $this->renameIntoPlace($sftp, $writePath, $finalPath);
             }
         } catch (\Throwable $e) {
             $progress?->failed($e);
@@ -1136,14 +1130,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
             }
 
-            if (! $this->ssh2->sftpRename($sftp, $partialPath, $finalPath)) {
-                // Same retryable wording as the upload rename failure — the
-                // partial stays intact for the next attempt.
-                throw new TransferException(
-                    'Failed to copy local stream to remote file: '
-                    . $finalPath . ' (rename of partial ' . $partialPath . ' failed)',
-                );
-            }
+            // A refused rename keeps the partial: the next resumeUpload()
+            // call finds it complete and only repeats the rename.
+            $this->renameIntoPlace($sftp, $partialPath, $finalPath);
             $this->verifyRemoteHash($localFilePath, $finalPath);
         } catch (\Throwable $e) {
             $progress?->failed($e);
@@ -1322,6 +1311,81 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 'partial' => $partialPath,
                 'exception' => $e::class,
                 'reason' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Rename a finished partial onto `$finalPath`, replacing a regular file
+     * that is already there.
+     *
+     * A plain SFTP rename comes first and is all a new path costs. Servers
+     * on SFTP version 3, OpenSSH's sftp-server among them, refuse it when
+     * the target exists, and ext-ssh2 cannot send the
+     * `posix-rename@openssh.com` request that would replace in place. So
+     * when that rename fails and the destination is a regular file, the
+     * file is moved to a hidden `.{basename}.backup-{hex}` sibling, the
+     * partial is renamed into place and the backup is deleted. When the
+     * second rename fails, the backup is moved back. A directory or any
+     * other non-regular entry at the destination is never moved.
+     *
+     * Every failure throws a {@see TransferException} whose message holds
+     * none of {@see RetryClassifier::RETRYABLE_TRANSFER_MESSAGE_FRAGMENTS}:
+     * a refused rename is the server's answer, and sending the file again
+     * does not change it.
+     *
+     * @param resource $sftp
+     * @throws TransferException
+     */
+    private function renameIntoPlace(mixed $sftp, string $partialPath, string $finalPath): void
+    {
+        // Kept in a variable: the same call is made again below, and PHPStan
+        // would otherwise carry this result over to it.
+        $renamed = $this->ssh2->sftpRename($sftp, $partialPath, $finalPath);
+        if ($renamed) {
+            return;
+        }
+
+        $failure = 'Could not move the upload into place at ' . $finalPath
+            . ': rename of partial ' . $partialPath . ' failed';
+
+        $stat = $this->ssh2->sftpStat($sftp, $finalPath);
+        if ($stat === false) {
+            throw new TransferException($failure . ', and the destination does not exist');
+        }
+        if ((($stat['mode'] ?? 0) & 0o170000) !== 0o100000) {
+            throw new TransferException($failure . '; the destination is not a regular file and was left alone');
+        }
+
+        $backupPath = StreamCopier::partialPath($finalPath, 'backup-' . bin2hex(random_bytes(4)));
+        if (! $this->ssh2->sftpRename($sftp, $finalPath, $backupPath)) {
+            throw new TransferException($failure . '; moving the existing file aside failed too, nothing was replaced');
+        }
+
+        if (! $this->ssh2->sftpRename($sftp, $partialPath, $finalPath)) {
+            if ($this->ssh2->sftpRename($sftp, $backupPath, $finalPath)) {
+                throw new TransferException($failure . ' after the existing file was moved aside; the original was restored');
+            }
+
+            throw new TransferException(
+                $failure . ' after the existing file was moved aside, and moving it back failed too;'
+                . ' the original is at ' . $backupPath,
+            );
+        }
+
+        try {
+            $removed = $this->ssh2->sftpUnlink($sftp, $backupPath);
+            $reason = 'the server refused to delete it';
+        } catch (\Throwable $e) {
+            $removed = false;
+            $reason = $e->getMessage();
+        }
+        if (! $removed) {
+            // The new file is in place: a leftover backup is not a failed upload.
+            $this->log('warning', 'SFTP backup cleanup failed', [
+                'remote' => $finalPath,
+                'backup' => $backupPath,
+                'reason' => $reason,
             ]);
         }
     }

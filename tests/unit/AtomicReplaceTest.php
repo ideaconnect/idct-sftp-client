@@ -1,0 +1,448 @@
+<?php
+
+declare(strict_types=1);
+
+namespace IDCT\Networking\Ssh\Tests;
+
+use IDCT\Networking\Ssh\Auth\AuthMode;
+use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Directory\ConflictPolicy;
+use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
+use IDCT\Networking\Ssh\Directory\UploadResult;
+use IDCT\Networking\Ssh\Exception\TransferException;
+use IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy;
+use IDCT\Networking\Ssh\SftpClient;
+use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
+use IDCT\Networking\Ssh\Tests\Support\RecordingProgressListener;
+use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\UsesClass;
+use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * Atomic uploads onto a path that already holds a file (#34).
+ *
+ * The adapter double behaves like OpenSSH's sftp-server: a rename onto
+ * an existing target is refused, any other rename moves the entry in
+ * the fixture directory, and stat reports the entry's real size and
+ * mode. The client runs with a retry policy that would retry a
+ * retryable failure five times, so a test that sees one attempt proves
+ * that the failure was not retried.
+ */
+#[CoversClass(SftpClient::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Retry\RetryClassifier::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Auth\AuthDispatcher::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Transfer\StreamCopier::class)]
+#[UsesClass(AuthMode::class)]
+#[UsesClass(Credentials::class)]
+#[UsesClass(ExponentialBackoffRetryPolicy::class)]
+#[UsesClass(ConflictPolicy::class)]
+#[UsesClass(SymlinkPolicy::class)]
+#[UsesClass(UploadResult::class)]
+#[UsesClass(TransferException::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Exception\SshException::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Path\PathValidator::class)]
+final class AtomicReplaceTest extends TestCase
+{
+    private const FINAL = '/uploads/dest.bin';
+
+    private const PARTIAL = '/^\/uploads\/\.dest\.bin\.(partial-[0-9a-f]{8}|resume)$/';
+
+    private const BACKUP = '/^\.dest\.bin\.backup-[0-9a-f]{8}$/';
+
+    private SftpFixture $fixture;
+
+    /** @var Ssh2FunctionsInterface&MockObject */
+    private Ssh2FunctionsInterface $ssh2;
+
+    /**
+     * Renames the double refuses on top of the OpenSSH rule.
+     *
+     * @var list<\Closure(string, string): bool>
+     */
+    private array $refusals = [];
+
+    /** @var (\Closure(string): bool)|null replaces the default unlink */
+    private ?\Closure $unlink = null;
+
+    /** @var list<array{string, string}> every rename the client asked for */
+    private array $renames = [];
+
+    /** @var list<string> every path the client stat()ed */
+    private array $stats = [];
+
+    protected function setUp(): void
+    {
+        $this->fixture = new SftpFixture();
+        $this->ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
+        $this->ssh2->method('connect')->willReturn(new \stdClass());
+        $this->ssh2->method('authPassword')->willReturn(true);
+        $this->ssh2->method('sftp')->willReturn(new \stdClass());
+        $this->ssh2->method('sftpStreamUri')->willReturnCallback(
+            static fn(mixed $h, string $p): string => 'ssh2.sftp://1/' . ltrim($p, '/'),
+        );
+        $this->ssh2->method('sftpStat')->willReturnCallback(function (mixed $h, string $p): array|false {
+            $this->stats[] = $p;
+            $abs = $this->abs($p);
+            clearstatcache(true, $abs);
+            $st = @stat($abs);
+
+            return $st === false ? false : ['size' => $st['size'], 'mode' => $st['mode']];
+        });
+        $this->ssh2->method('sftpRename')->willReturnCallback(function (mixed $h, string $from, string $to): bool {
+            $this->renames[] = [$from, $to];
+            foreach ($this->refusals as $refuse) {
+                if ($refuse($from, $to)) {
+                    return false;
+                }
+            }
+            $fromAbs = $this->abs($from);
+            $toAbs = $this->abs($to);
+            if (! file_exists($fromAbs) || file_exists($toAbs)) {
+                return false;
+            }
+
+            return rename($fromAbs, $toAbs);
+        });
+        $this->ssh2->method('sftpUnlink')->willReturnCallback(function (mixed $h, string $p): bool {
+            if ($this->unlink !== null) {
+                return ($this->unlink)($p);
+            }
+            $abs = $this->abs($p);
+
+            return is_file($abs) && unlink($abs);
+        });
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function uploadMethods(): iterable
+    {
+        yield 'upload()' => ['upload'];
+        yield 'uploadStream()' => ['uploadStream'];
+        yield 'resumeUpload()' => ['resumeUpload'];
+    }
+
+    #[DataProvider('uploadMethods')]
+    public function testReplacesAnExistingFileWithoutLeavingAHiddenSibling(string $method): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $progress = new RecordingProgressListener();
+
+        $this->send($method, 'NEW-CONTENT', $progress);
+
+        self::assertSame('NEW-CONTENT', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+        self::assertSame(1, $this->attempts($progress));
+    }
+
+    #[DataProvider('uploadMethods')]
+    public function testANewPathCostsOneRenameAndNoStatOfTheDestination(string $method): void
+    {
+        $this->send($method, 'FRESH');
+
+        self::assertSame('FRESH', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+        self::assertCount(1, $this->renames);
+        self::assertNotContains(self::FINAL, $this->stats);
+    }
+
+    #[DataProvider('uploadMethods')]
+    public function testRestoresTheOriginalWhenTheSecondRenameIsRefused(string $method): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $this->refuse(self::PARTIAL, self::FINAL);
+        $progress = new RecordingProgressListener();
+
+        $error = $this->sendExpectingFailure($method, 'NEW-CONTENT', $progress);
+
+        self::assertStringContainsString(
+            'rename of partial ' . $this->partialRenamedFrom() . ' failed',
+            $error->getMessage(),
+        );
+        self::assertStringContainsString('the original was restored', $error->getMessage());
+        self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
+        self::assertSame($this->leftAfterAFailure($method, 'NEW-CONTENT'), $this->hiddenEntries());
+        self::assertSame(1, $this->attempts($progress));
+    }
+
+    #[DataProvider('uploadMethods')]
+    public function testLeavesTheOriginalInOneBackupWhenTheRestoreIsRefusedToo(string $method): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $this->refuse(self::PARTIAL, self::FINAL);
+        $this->refuse('/^\/uploads\/\.dest\.bin\.backup-[0-9a-f]{8}$/', self::FINAL);
+        $progress = new RecordingProgressListener();
+
+        $error = $this->sendExpectingFailure($method, 'NEW-CONTENT', $progress);
+
+        self::assertFalse($this->fixture->remoteExists(self::FINAL));
+        $backups = array_values(array_filter(
+            $this->entries(),
+            static fn(string $name): bool => preg_match(self::BACKUP, $name) === 1,
+        ));
+        self::assertCount(1, $backups);
+        self::assertSame('OLD', $this->fixture->readRemote('/uploads/' . $backups[0]));
+        self::assertStringContainsString('the original is at /uploads/' . $backups[0], $error->getMessage());
+        self::assertStringContainsString(
+            'rename of partial ' . $this->partialRenamedFrom() . ' failed',
+            $error->getMessage(),
+        );
+        self::assertSame(
+            $this->leftAfterAFailure($method, 'NEW-CONTENT', $backups[0]),
+            $this->hiddenEntries(),
+        );
+        self::assertSame(1, $this->attempts($progress));
+    }
+
+    #[DataProvider('uploadMethods')]
+    public function testNeverMovesADirectoryAtTheDestination(string $method): void
+    {
+        $this->fixture->writeRemote(self::FINAL . '/keep.txt', 'KEEP');
+        $progress = new RecordingProgressListener();
+
+        $error = $this->sendExpectingFailure($method, 'NEW-CONTENT', $progress);
+
+        self::assertStringContainsString('not a regular file', $error->getMessage());
+        self::assertDirectoryExists($this->abs(self::FINAL));
+        self::assertSame(['.', '..', 'keep.txt'], scandir($this->abs(self::FINAL)));
+        self::assertSame('KEEP', $this->fixture->readRemote(self::FINAL . '/keep.txt'));
+        self::assertSame($this->leftAfterAFailure($method, 'NEW-CONTENT'), $this->hiddenEntries());
+        self::assertSame(1, $this->attempts($progress));
+    }
+
+    #[DataProvider('uploadMethods')]
+    public function testDoesNotRetryARefusedRenameOntoAMissingDestination(string $method): void
+    {
+        $this->refuse(self::PARTIAL, self::FINAL);
+        $progress = new RecordingProgressListener();
+
+        $error = $this->sendExpectingFailure($method, 'NEW-CONTENT', $progress);
+
+        self::assertStringContainsString('the destination does not exist', $error->getMessage());
+        self::assertStringContainsString(
+            'rename of partial ' . $this->partialRenamedFrom() . ' failed',
+            $error->getMessage(),
+        );
+        self::assertFalse($this->fixture->remoteExists(self::FINAL));
+        self::assertSame($this->leftAfterAFailure($method, 'NEW-CONTENT'), $this->hiddenEntries());
+        self::assertSame(1, $this->attempts($progress));
+    }
+
+    #[DataProvider('uploadMethods')]
+    public function testChangesNothingWhenTheExistingFileCannotBeMovedAside(string $method): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $this->refusals[] = static fn(string $from, string $to): bool => $from === self::FINAL;
+        $progress = new RecordingProgressListener();
+
+        $error = $this->sendExpectingFailure($method, 'NEW-CONTENT', $progress);
+
+        self::assertStringContainsString('nothing was replaced', $error->getMessage());
+        self::assertStringContainsString(
+            'rename of partial ' . $this->partialRenamedFrom() . ' failed',
+            $error->getMessage(),
+        );
+        self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
+        self::assertSame($this->leftAfterAFailure($method, 'NEW-CONTENT'), $this->hiddenEntries());
+        self::assertSame(1, $this->attempts($progress));
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function backupCleanupFailures(): iterable
+    {
+        foreach (self::uploadMethods() as $name => [$method]) {
+            yield $name . ', unlink refused' => [$method, false];
+            yield $name . ', unlink throws' => [$method, true];
+        }
+    }
+
+    #[DataProvider('backupCleanupFailures')]
+    public function testSucceedsAndWarnsWhenTheBackupCannotBeDeleted(string $method, bool $throws): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $this->unlink = static function (string $path) use ($throws): bool {
+            if ($throws) {
+                throw new \RuntimeException('peer gone');
+            }
+
+            return false;
+        };
+        $logger = new CapturingLogger();
+        $progress = new RecordingProgressListener();
+
+        $this->send($method, 'NEW-CONTENT', $progress, $logger);
+
+        self::assertSame('NEW-CONTENT', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['completed'], array_slice($progress->eventNames(), -1));
+        self::assertSame(1, $this->attempts($progress));
+        $hidden = $this->hiddenEntries();
+        self::assertCount(1, $hidden);
+        self::assertMatchesRegularExpression(self::BACKUP, $hidden[0]);
+        self::assertSame('OLD', $this->fixture->readRemote('/uploads/' . $hidden[0]));
+
+        $warnings = array_values(array_filter(
+            $logger->at('warning'),
+            static fn(array $r): bool => $r['message'] === 'SFTP backup cleanup failed',
+        ));
+        self::assertCount(1, $warnings);
+        self::assertSame('/uploads/' . $hidden[0], $warnings[0]['context']['backup']);
+        self::assertSame(self::FINAL, $warnings[0]['context']['remote']);
+        self::assertSame(
+            $throws ? 'peer gone' : 'the server refused to delete it',
+            $warnings[0]['context']['reason'],
+        );
+    }
+
+    public function testUploadDirectoryWithTheDefaultOverwriteReplacesExistingFiles(): void
+    {
+        $this->fixture->writeRemote('/uploads/tree/a.txt', 'OLD');
+        $local = $this->fixture->rootDir . '/local-tree';
+        mkdir($local);
+        file_put_contents($local . '/a.txt', 'NEW');
+        file_put_contents($local . '/b.txt', 'BB');
+
+        $result = $this->client()->uploadDirectory($local, '/uploads/tree');
+
+        self::assertSame(2, $result->filesTransferred);
+        self::assertSame([], $result->failures);
+        self::assertSame('NEW', $this->fixture->readRemote('/uploads/tree/a.txt'));
+        self::assertSame('BB', $this->fixture->readRemote('/uploads/tree/b.txt'));
+        $names = scandir($this->abs('/uploads/tree'));
+        self::assertNotFalse($names);
+        sort($names);
+        self::assertSame(['.', '..', 'a.txt', 'b.txt'], $names);
+    }
+
+    // ─── helpers ───────────────────────────────────────────────────────
+
+    /** Refuse every rename of a source matching `$source` onto `$target`. */
+    private function refuse(string $source, string $target): void
+    {
+        $this->refusals[] = static fn(string $from, string $to): bool => $to === $target
+            && preg_match($source, $from) === 1;
+    }
+
+    /**
+     * The hidden entries a failed call leaves next to the destination
+     * (sorted): `upload()` and `uploadStream()` delete their partial,
+     * `resumeUpload()` keeps it whole for the next call.
+     *
+     * @return list<string>
+     */
+    private function leftAfterAFailure(string $method, string $content, ?string $backup = null): array
+    {
+        $hidden = $backup === null ? [] : [$backup];
+        if ($method === 'resumeUpload') {
+            self::assertSame($content, $this->fixture->readRemote('/uploads/.dest.bin.resume'));
+            $hidden[] = '.dest.bin.resume';
+        }
+        sort($hidden);
+
+        return $hidden;
+    }
+
+    /** The one partial the call renamed from: a second one would mean a second transfer. */
+    private function partialRenamedFrom(): string
+    {
+        $partials = array_values(array_unique(array_filter(
+            array_column($this->renames, 0),
+            static fn(string $from): bool => preg_match(self::PARTIAL, $from) === 1,
+        )));
+        self::assertCount(1, $partials);
+
+        return $partials[0];
+    }
+
+    private function send(
+        string $method,
+        string $content,
+        ?RecordingProgressListener $progress = null,
+        ?CapturingLogger $logger = null,
+    ): void {
+        $client = $this->client();
+        if ($logger !== null) {
+            $client->setLogger($logger);
+        }
+
+        if ($method === 'uploadStream') {
+            $stream = fopen('php://memory', 'r+b');
+            self::assertNotFalse($stream);
+            fwrite($stream, $content);
+            rewind($stream);
+
+            try {
+                $client->uploadStream($stream, self::FINAL, progress: $progress);
+            } finally {
+                fclose($stream);
+            }
+
+            return;
+        }
+
+        $local = $this->fixture->rootDir . '/local-' . bin2hex(random_bytes(4)) . '.txt';
+        file_put_contents($local, $content);
+        if ($method === 'upload') {
+            $client->upload($local, self::FINAL, $progress);
+        } else {
+            $client->resumeUpload($local, self::FINAL, progress: $progress);
+        }
+    }
+
+    private function sendExpectingFailure(
+        string $method,
+        string $content,
+        RecordingProgressListener $progress,
+    ): TransferException {
+        try {
+            $this->send($method, $content, $progress);
+        } catch (TransferException $e) {
+            return $e;
+        }
+
+        self::fail('expected a TransferException');
+    }
+
+    private function client(): SftpClient
+    {
+        $client = new SftpClient(false, $this->ssh2, new ExponentialBackoffRetryPolicy(5, 1, 1, 0.0));
+        $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+        $client->connect('example.com');
+
+        return $client;
+    }
+
+    /** Attempts the retry loop made: each one starts a new transfer. */
+    private function attempts(RecordingProgressListener $progress): int
+    {
+        return \count(array_filter($progress->eventNames(), static fn(string $e): bool => $e === 'started'));
+    }
+
+    /** @return list<string> */
+    private function entries(): array
+    {
+        $names = scandir($this->abs('/uploads'));
+        self::assertNotFalse($names);
+        $names = array_values(array_diff($names, ['.', '..']));
+        sort($names);
+
+        return $names;
+    }
+
+    /** @return list<string> */
+    private function hiddenEntries(): array
+    {
+        return array_values(array_filter($this->entries(), static fn(string $n): bool => str_starts_with($n, '.')));
+    }
+
+    private function abs(string $remote): string
+    {
+        return $this->fixture->rootDir . '/' . ltrim($remote, '/');
+    }
+}
