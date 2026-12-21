@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace IDCT\Networking\Ssh\Ssh2;
 
+use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
+use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
+
 /**
  * Default {@see Ssh2FunctionsInterface} implementation backed by ext-ssh2.
  *
@@ -13,6 +16,14 @@ namespace IDCT\Networking\Ssh\Ssh2;
  */
 final class Ssh2Functions implements Ssh2FunctionsInterface
 {
+    // ext-ssh2's `ssh2_fingerprint()` flag bits (php_ssh2.h). Written as
+    // literals so the mapping does not depend on which constants the loaded
+    // release defines: SHA256 exists only in ext-ssh2 1.6.1 and later.
+    private const FINGERPRINT_MD5 = 0x0000;    // SSH2_FINGERPRINT_MD5
+    private const FINGERPRINT_SHA1 = 0x0001;   // SSH2_FINGERPRINT_SHA1
+    private const FINGERPRINT_RAW = 0x0002;    // SSH2_FINGERPRINT_RAW
+    private const FINGERPRINT_SHA256 = 0x0004; // SSH2_FINGERPRINT_SHA256 (ext-ssh2 >= 1.6.1)
+
     // Every ssh2_* call carries `@` because ext-ssh2 emits E_WARNING on every
     // recoverable false-return (auth rejected, file missing, peer torn down,
     // permission denied). Without suppression those warnings escape to global
@@ -25,6 +36,24 @@ final class Ssh2Functions implements Ssh2FunctionsInterface
     public function connect(string $host, int $port, ?array $methods = null, ?array $callbacks = null): mixed
     {
         return @ssh2_connect($host, $port, $methods ?? [], $callbacks ?? []);
+    }
+
+    /** {@inheritDoc} */
+    public function fingerprintFlags(FingerprintAlgorithm $algorithm, FingerprintEncoding $encoding): ?int
+    {
+        // ext-ssh2 before 1.6.1 has no SHA-256 flag: there, the bit
+        // FingerprintAlgorithm::Sha256's value would set is RAW, and
+        // ssh2_fingerprint() silently returns MD5.
+        $hash = match ($algorithm) {
+            FingerprintAlgorithm::Md5 => self::FINGERPRINT_MD5,
+            FingerprintAlgorithm::Sha1 => self::FINGERPRINT_SHA1,
+            FingerprintAlgorithm::Sha256 => \defined('SSH2_FINGERPRINT_SHA256') ? self::FINGERPRINT_SHA256 : null,
+        };
+        if ($hash === null) {
+            return null;
+        }
+
+        return $encoding === FingerprintEncoding::Raw ? $hash | self::FINGERPRINT_RAW : $hash;
     }
 
     /** {@inheritDoc} */

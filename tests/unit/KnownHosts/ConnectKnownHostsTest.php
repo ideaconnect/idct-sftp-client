@@ -181,7 +181,8 @@ final class ConnectKnownHostsTest extends TestCase
 
     public function testKnownHostsAndExpectedFingerprintBothRunSuccessPath(): void
     {
-        // Both checks must pass when both are configured.
+        // Both checks must pass when both are configured. SERVER_FP is a
+        // SHA-1, so the pin names FingerprintAlgorithm::Sha1 (flags 1).
         $path = $this->tmpDir . '/known';
         file_put_contents($path, 'example.com sha1-fpr ' . self::SERVER_FP . "\n");
 
@@ -189,12 +190,15 @@ final class ConnectKnownHostsTest extends TestCase
         // disconnect() fires on __destruct, so don't pin a "never" expectation
         // here — assert only that connect() completed without throwing.
         $this->ssh2->method('disconnect')->willReturn(true);
+        $this->ssh2->expects(self::once())->method('fingerprintFlags')
+            ->with(FingerprintAlgorithm::Sha1, FingerprintEncoding::Hex)
+            ->willReturn(1);
 
         $client->connect(
             'example.com',
             22,
             expectedFingerprint: self::SERVER_FP,
-            fingerprintAlgorithm: FingerprintAlgorithm::Sha256,
+            fingerprintAlgorithm: FingerprintAlgorithm::Sha1,
             fingerprintEncoding: FingerprintEncoding::Hex,
             knownHostsFile: $path,
         );

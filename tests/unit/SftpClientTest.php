@@ -17,9 +17,11 @@ use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
 use IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -46,6 +48,15 @@ use Psr\Log\NullLogger;
 #[UsesClass(\IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy::class)]
 final class SftpClientTest extends TestCase
 {
+    // Digests of a made-up host key blob, as ssh2_fingerprint() would compute them.
+    private const MD5_HEX = '6930072a1f1931409725e4d88ab3e2f1';
+    private const SHA1_HEX = '6fce65a247223c67af7f69553dbfb728dc2384fc';
+    private const SHA256_HEX = 'a487788923aec6567d71195c0560044c5a354f89af6e1d4ef803645e8301cf16';
+    /** The same SHA-256 as OpenSSH prints it (`ssh-keygen -l`: base64, no padding). */
+    private const SHA256_BASE64 = 'pId4iSOuxlZ9cRlcBWAETFo1T4mvbh1O+ANkXoMBzxY';
+    /** SHA-256 of a different key. */
+    private const OTHER_SHA256_HEX = '374c5f2f7dde1bec7c16a436c61430bd20e3e63593e8cb2e9053ade1c67a130b';
+
     private ?SftpFixture $fixture = null;
 
     private object $session;
@@ -153,42 +164,257 @@ final class SftpClientTest extends TestCase
 
     public function testConnectVerifiesFingerprintMatch(): void
     {
+        // The default algorithm (Sha256) asks the adapter for its flags and
+        // passes exactly those to ssh2_fingerprint(): 4 is ext-ssh2 1.6.1's
+        // SSH2_FINGERPRINT_SHA256. The literal matters: on ext-ssh2 < 1.6.1
+        // the enum's own value (2) means "raw MD5".
         $client = $this->newClientWithCredentials();
         $this->ssh2->method('connect')->willReturn($this->session);
         $this->ssh2->method('authPassword')->willReturn(true);
-        $this->ssh2->method('sftp')->willReturn($this->sftpHandle);
+        $this->ssh2->expects(self::once())->method('sftp')->willReturn($this->sftpHandle);
+        $this->ssh2->expects(self::once())->method('fingerprintFlags')
+            ->with(FingerprintAlgorithm::Sha256, FingerprintEncoding::Hex)
+            ->willReturn(4);
         $this->ssh2->expects(self::once())->method('fingerprint')
-            ->with($this->session, FingerprintAlgorithm::Sha256->value | FingerprintEncoding::Hex->value)
-            ->willReturn('AABBCC');
+            ->with($this->session, 4)
+            ->willReturn(strtoupper(self::SHA256_HEX));
 
-        $client->connect('example.com', 22, null, 'aabbcc');
-        self::assertSame($client, $client);
+        $client->connect('example.com', 22, null, self::SHA256_HEX);
     }
 
     public function testConnectFingerprintReadFailureDisconnectsAndThrows(): void
     {
         $client = $this->newClientWithCredentials();
         $this->ssh2->method('connect')->willReturn($this->session);
+        $this->ssh2->method('fingerprintFlags')->willReturn(4);
         $this->ssh2->method('fingerprint')->willReturn(false);
         $this->ssh2->expects(self::once())->method('disconnect')->with($this->session)->willReturn(true);
         $this->ssh2->expects(self::never())->method('authPassword');
 
         $this->expectException(ConnectionException::class);
         $this->expectExceptionMessage('Could not read host key fingerprint');
-        $client->connect('example.com', 22, null, 'aabb');
+        $client->connect('example.com', 22, null, self::SHA256_HEX);
     }
 
     public function testConnectFingerprintMismatchDisconnectsAndThrows(): void
     {
         $client = $this->newClientWithCredentials();
         $this->ssh2->method('connect')->willReturn($this->session);
-        $this->ssh2->method('fingerprint')->willReturn('AABBCC');
+        $this->ssh2->method('fingerprintFlags')->willReturn(4);
+        $this->ssh2->method('fingerprint')->willReturn(strtoupper(self::OTHER_SHA256_HEX));
         $this->ssh2->expects(self::once())->method('disconnect')->with($this->session)->willReturn(true);
         $this->ssh2->expects(self::never())->method('authPassword');
 
         $this->expectException(ConnectionException::class);
-        $this->expectExceptionMessage('Host key fingerprint mismatch');
-        $client->connect('example.com', 22, null, 'DEADBEEF');
+        $this->expectExceptionMessage(\sprintf(
+            'Host key fingerprint mismatch for example.com:22 (expected %s, got %s).',
+            self::SHA256_HEX,
+            self::OTHER_SHA256_HEX,
+        ));
+        $client->connect('example.com', 22, null, strtoupper(self::SHA256_HEX));
+    }
+
+    public function testConnectRefusesAPinTheLoadedExtensionCannotCompute(): void
+    {
+        // ext-ssh2 < 1.6.1: no SHA-256 flag. The pin is refused before any
+        // session is opened, instead of being compared against raw MD5.
+        $client = $this->newClientWithCredentials();
+        $this->ssh2->expects(self::once())->method('fingerprintFlags')
+            ->with(FingerprintAlgorithm::Sha256, FingerprintEncoding::Hex)
+            ->willReturn(null);
+        $this->ssh2->expects(self::never())->method('connect');
+        $this->ssh2->expects(self::never())->method('fingerprint');
+
+        $this->expectException(ConfigurationException::class);
+        $this->expectExceptionMessage(
+            'FingerprintAlgorithm::Sha256 is not available with the loaded ext-ssh2: SHA-256 host key '
+            . 'fingerprints need ext-ssh2 1.6.1 or later. Upgrade ext-ssh2, or pin the SHA-1 '
+            . 'fingerprint with FingerprintAlgorithm::Sha1.',
+        );
+        $client->connect('example.com', 22, null, self::SHA256_HEX);
+    }
+
+    /**
+     * @return iterable<string, array{FingerprintAlgorithm, int, string, string}>
+     */
+    public static function acceptedHexPins(): iterable
+    {
+        yield 'SHA-1, mixed case with colons' => [
+            FingerprintAlgorithm::Sha1,
+            1,
+            '6F:ce:65:A2:47:22:3C:67:AF:7f:69:55:3D:bf:B7:28:DC:23:84:fc',
+            self::SHA1_HEX,
+        ];
+        yield 'MD5 with the ssh-keygen -E md5 label' => [
+            FingerprintAlgorithm::Md5,
+            0,
+            'MD5:' . implode(':', str_split(self::MD5_HEX, 2)),
+            self::MD5_HEX,
+        ];
+        yield 'SHA-256 with a lowercase label, upper case digits' => [
+            FingerprintAlgorithm::Sha256,
+            4,
+            'sha256:' . strtoupper(self::SHA256_HEX),
+            self::SHA256_HEX,
+        ];
+    }
+
+    #[DataProvider('acceptedHexPins')]
+    public function testConnectAcceptsHexPinsWithSeparatorsALabelAndAnyCase(
+        FingerprintAlgorithm $algorithm,
+        int $flags,
+        string $pin,
+        string $digest,
+    ): void {
+        $client = $this->newClientWithCredentials();
+        $this->ssh2->method('connect')->willReturn($this->session);
+        $this->ssh2->method('authPassword')->willReturn(true);
+        $this->ssh2->expects(self::once())->method('sftp')->willReturn($this->sftpHandle);
+        $this->ssh2->method('fingerprintFlags')
+            ->with($algorithm, FingerprintEncoding::Hex)
+            ->willReturn($flags);
+        // ext-ssh2 writes hex in upper case.
+        $this->ssh2->expects(self::once())->method('fingerprint')
+            ->with($this->session, $flags)
+            ->willReturn(strtoupper($digest));
+
+        $client->connect('example.com', 22, null, $pin, $algorithm);
+    }
+
+    /**
+     * @return iterable<string, array{FingerprintAlgorithm, FingerprintEncoding, int, string, string}>
+     */
+    public static function malformedPins(): iterable
+    {
+        $hexRule = 'The expected %s host key fingerprint (FingerprintEncoding::Hex) must be %d hex digits '
+            . '(":" separators and a leading "%s" label are allowed); %s.';
+
+        yield 'a SHA-1 pin under the Sha256 default (the old README Quick start)' => [
+            FingerprintAlgorithm::Sha256,
+            FingerprintEncoding::Hex,
+            4,
+            self::SHA1_HEX,
+            \sprintf($hexRule, 'Sha256', 64, 'SHA256:', 'the given one has 40'),
+        ];
+        yield 'OpenSSH\'s SHA256:<base64> form (ssh-keygen -l)' => [
+            FingerprintAlgorithm::Sha256,
+            FingerprintEncoding::Hex,
+            4,
+            'SHA256:' . self::SHA256_BASE64,
+            'The expected Sha256 host key fingerprint is in the base64 form OpenSSH prints ("SHA256:..." '
+            . 'from ssh-keygen -l); pass the 64 hex digits of the digest instead.',
+        ];
+        yield 'base64 with a stray colon is not called base64' => [
+            FingerprintAlgorithm::Sha256,
+            FingerprintEncoding::Hex,
+            4,
+            'SHA256:' . substr(self::SHA256_BASE64, 0, 20) . ':' . substr(self::SHA256_BASE64, 20),
+            \sprintf($hexRule, 'Sha256', 64, 'SHA256:', 'the given one holds characters that are not hex digits'),
+        ];
+        yield 'a label of another algorithm' => [
+            FingerprintAlgorithm::Sha1,
+            FingerprintEncoding::Hex,
+            1,
+            'SHA256:' . self::SHA1_HEX,
+            \sprintf($hexRule, 'Sha1', 40, 'SHA1:', 'the given one holds characters that are not hex digits'),
+        ];
+        yield 'an MD5 pin one digit short' => [
+            FingerprintAlgorithm::Md5,
+            FingerprintEncoding::Hex,
+            0,
+            substr(self::MD5_HEX, 1),
+            \sprintf($hexRule, 'Md5', 32, 'MD5:', 'the given one has 31'),
+        ];
+        yield 'a raw SHA-256 pin of 16 bytes' => [
+            FingerprintAlgorithm::Sha256,
+            FingerprintEncoding::Raw,
+            6,
+            hex2bin(self::MD5_HEX),
+            'A raw Sha256 host key fingerprint (FingerprintEncoding::Raw) is 32 bytes; the expected fingerprint is 16.',
+        ];
+        yield 'a raw SHA-1 pin given as hex' => [
+            FingerprintAlgorithm::Sha1,
+            FingerprintEncoding::Raw,
+            3,
+            self::SHA1_HEX,
+            'A raw Sha1 host key fingerprint (FingerprintEncoding::Raw) is 20 bytes; the expected fingerprint is 40.',
+        ];
+    }
+
+    #[DataProvider('malformedPins')]
+    public function testConnectRefusesAMalformedPinBeforeAnySession(
+        FingerprintAlgorithm $algorithm,
+        FingerprintEncoding $encoding,
+        int $flags,
+        string $pin,
+        string $message,
+    ): void {
+        $client = $this->newClientWithCredentials();
+        $this->ssh2->method('fingerprintFlags')->with($algorithm, $encoding)->willReturn($flags);
+        $this->ssh2->expects(self::never())->method('connect');
+        $this->ssh2->expects(self::never())->method('fingerprint');
+
+        $this->expectException(ConfigurationException::class);
+        $this->expectExceptionMessage($message);
+        $client->connect('example.com', 22, null, $pin, $algorithm, $encoding);
+    }
+
+    public function testConnectRawMismatchReportsHexOnly(): void
+    {
+        $logger = new CapturingLogger();
+        $client = $this->newClientWithCredentials();
+        $client->setLogger($logger);
+        $this->ssh2->method('connect')->willReturn($this->session);
+        $this->ssh2->method('fingerprintFlags')
+            ->with(FingerprintAlgorithm::Sha256, FingerprintEncoding::Raw)
+            ->willReturn(6);
+        $this->ssh2->expects(self::once())->method('fingerprint')
+            ->with($this->session, 6)
+            ->willReturn(hex2bin(self::OTHER_SHA256_HEX));
+        $this->ssh2->expects(self::once())->method('disconnect')->with($this->session)->willReturn(true);
+
+        try {
+            $client->connect('example.com', 22, null, hex2bin(self::SHA256_HEX), fingerprintEncoding: FingerprintEncoding::Raw);
+            self::fail('Expected a fingerprint mismatch.');
+        } catch (ConnectionException $e) {
+            self::assertSame(
+                \sprintf(
+                    'Host key fingerprint mismatch for example.com:22 (expected %s, got %s).',
+                    self::SHA256_HEX,
+                    self::OTHER_SHA256_HEX,
+                ),
+                $e->getMessage(),
+            );
+        }
+
+        $records = array_values(array_filter(
+            $logger->at('error'),
+            static fn(array $r): bool => $r['message'] === 'Host key fingerprint mismatch',
+        ));
+        self::assertCount(1, $records);
+        self::assertSame(self::SHA256_HEX, $records[0]['context']['expected'] ?? null);
+        self::assertSame(self::OTHER_SHA256_HEX, $records[0]['context']['actual'] ?? null);
+    }
+
+    public function testConnectComparesARawPinByteForByte(): void
+    {
+        // Raw digests are bytes: a pin that differs only in letter case is
+        // a different digest, not the same one.
+        $digest = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ012345';
+        $client = $this->newClientWithCredentials();
+        $this->ssh2->method('connect')->willReturn($this->session);
+        $this->ssh2->method('fingerprintFlags')->willReturn(6);
+        $this->ssh2->method('fingerprint')->willReturn(strtolower($digest));
+        $this->ssh2->expects(self::once())->method('disconnect')->with($this->session)->willReturn(true);
+        $this->ssh2->expects(self::never())->method('authPassword');
+
+        $this->expectException(ConnectionException::class);
+        $this->expectExceptionMessage(\sprintf(
+            'Host key fingerprint mismatch for example.com:22 (expected %s, got %s).',
+            bin2hex($digest),
+            bin2hex(strtolower($digest)),
+        ));
+        $client->connect('example.com', 22, null, $digest, fingerprintEncoding: FingerprintEncoding::Raw);
     }
 
     public function testConnectPropagatesAuthFailure(): void
@@ -280,16 +506,19 @@ final class SftpClientTest extends TestCase
 
     public function testConnectWithCustomAlgorithmAndEncoding(): void
     {
+        $digest = hex2bin(self::MD5_HEX);
         $client = $this->newClientWithCredentials();
         $this->ssh2->method('connect')->willReturn($this->session);
         $this->ssh2->method('authPassword')->willReturn(true);
-        $this->ssh2->method('sftp')->willReturn($this->sftpHandle);
+        $this->ssh2->expects(self::once())->method('sftp')->willReturn($this->sftpHandle);
+        $this->ssh2->expects(self::once())->method('fingerprintFlags')
+            ->with(FingerprintAlgorithm::Md5, FingerprintEncoding::Raw)
+            ->willReturn(2);
         $this->ssh2->expects(self::once())->method('fingerprint')
-            ->with($this->session, FingerprintAlgorithm::Md5->value | FingerprintEncoding::Raw->value)
-            ->willReturn('xx');
+            ->with($this->session, 2)
+            ->willReturn($digest);
 
-        $client->connect('h', 22, null, 'XX', FingerprintAlgorithm::Md5, FingerprintEncoding::Raw);
-        self::assertNotNull($client);
+        $client->connect('h', 22, null, $digest, FingerprintAlgorithm::Md5, FingerprintEncoding::Raw);
     }
 
     public function testConnectTimeoutProbeFailsFast(): void
