@@ -37,7 +37,7 @@ tests/functional/bin/down
 | 01 | [`01-basic.php`](01-basic.php) | Connect → upload → download → close. The "hello world" of SftpClient. |
 | 02 | [`02-progress.php`](02-progress.php) | A simple CLI progress bar wired via `ProgressListenerInterface`. Sends 256 KiB through 16 KiB chunks so you actually see the bar move. |
 | 03 | [`03-resume-upload.php`](03-resume-upload.php) | Half-upload a file (truncating its `.resume` partial), then call `resumeUpload()` to finish — verifies the bytes round-trip identically. |
-| 04 | [`04-retry-policy.php`](04-retry-policy.php) | Plug a custom `RetryPolicyInterface` that prints every retry decision, then trigger a transient failure to see the backoff kick in. |
+| 04 | [`04-retry-policy.php`](04-retry-policy.php) | Plug a custom `RetryPolicyInterface` that prints every retry decision, then retry a failed first `connect()` to see the backoff kick in. |
 | 05 | [`05-upload-directory.php`](05-upload-directory.php) | Build a nested local tree, recursively upload it under `/data/example-tree/`, then re-run with `ConflictPolicy::Skip` to show idempotence. |
 | 06 | [`06-walk-and-cleanup.php`](06-walk-and-cleanup.php) | `walk()` the tree created by example 05, print each entry, then `removeDirectoryTree()` to wipe it. |
 | 07 | [`07-stream-from-s3.php`](07-stream-from-s3.php) | Read a payload seeded into the S3 fixture, `fopen` its HTTP URL, pipe the stream into `uploadStream()`. The same pattern works with `\Aws\S3\S3Client->getObject()->get('Body')->detach()`. |

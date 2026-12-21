@@ -196,6 +196,13 @@
   this file as they are since 1.0.0, says that `SftpClient` hands
   authentication to `AuthDispatcher`, lists the collaborator classes
   in its source layout and gives no Behat scenario count.
+* `examples/04-retry-policy.php` injects a failed first `connect()`
+  instead of a failed `sftpRename()`, since #34 made the rename
+  message no longer match `RetryClassifier`'s allowlist (`#33`'s
+  changelog entry already notes that the example loads again).
+  `ConnectionException` is always retried regardless of its message,
+  so the example shows a retry again: one `retry decision` line
+  between the connect section and `connect completed.` (#42).
 
 ## 1.0.2 — 2026-10-23
 

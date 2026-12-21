@@ -742,7 +742,7 @@ command.
 | 01 | [`01-basic.php`](examples/01-basic.php) | Round-trip a file via SFTP |
 | 02 | [`02-progress.php`](examples/02-progress.php) | CLI progress bar via `ProgressListenerInterface` |
 | 03 | [`03-resume-upload.php`](examples/03-resume-upload.php) | Abort an upload mid-stream and resume |
-| 04 | [`04-retry-policy.php`](examples/04-retry-policy.php) | Customise `ExponentialBackoffRetryPolicy` |
+| 04 | [`04-retry-policy.php`](examples/04-retry-policy.php) | Plug a custom `RetryPolicyInterface` and retry a failed first `connect()` |
 | 05 | [`05-upload-directory.php`](examples/05-upload-directory.php) | Recursive upload with `ConflictPolicy::Skip` |
 | 06 | [`06-walk-and-cleanup.php`](examples/06-walk-and-cleanup.php) | `walk()` + `removeDirectoryTree()` |
 | 07 | [`07-stream-from-s3.php`](examples/07-stream-from-s3.php) | `uploadStream` an HTTP object served by an S3 server |
