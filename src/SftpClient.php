@@ -92,8 +92,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private string $localPrefix = '';
 
     /**
-     * Prepended via {@see PathValidator::joinRemote()} to every REMOTE
-     * path. `''` disables prefixing. Absolute paths bypass the prefix.
+     * Prepended via {@see PathValidator::joinRemote()} to the remote path
+     * of the methods {@see setRemotePrefix()} lists. `''` disables
+     * prefixing. Absolute paths bypass the prefix.
      */
     private string $remotePrefix = '';
 
@@ -1813,11 +1814,15 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             );
         }
         PathValidator::validateRemotePath($remoteDir);
+        // Joined before the rtrim, so that $remoteDir === '/' (an absolute
+        // bypass of the prefix) still validates: rtrim('/', '/') on its own
+        // would leave '', which PathValidator rejects as empty.
+        $prefixedRoot = rtrim(PathValidator::joinRemote($this->remotePrefix, $remoteDir), '/');
         $remoteDir = rtrim($remoteDir, '/');
 
         $sftp = $this->requireSftp();
-        if ($createRemoteDir && $this->ssh2->sftpStat($sftp, $remoteDir) === false) {
-            $this->ssh2->sftpMkdir($sftp, $remoteDir, 0o755, true);
+        if ($createRemoteDir && $this->ssh2->sftpStat($sftp, $prefixedRoot) === false) {
+            $this->ssh2->sftpMkdir($sftp, $prefixedRoot, 0o755, true);
         }
 
         $localRoot = rtrim($localDir, \DIRECTORY_SEPARATOR);
@@ -1910,6 +1915,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
             $localPath = $info->getPathname();
             $remotePath = $remoteDir . '/' . str_replace(\DIRECTORY_SEPARATOR, '/', $info->getBasename());
+            // $remotePath stays unprefixed for the recursion and for
+            // upload() (which applies the prefix itself); only the direct
+            // sftpStat()/sftpMkdir() calls below and the conflict check
+            // need the prefixed form.
+            $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
             $isLink = $info->isLink();
 
             // Symlink policy gate — Skip records and bails; Follow lets
@@ -1946,10 +1956,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
 
                 try {
-                    if ($this->ssh2->sftpStat($sftp, $remotePath) === false
-                        && ! $this->ssh2->sftpMkdir($sftp, $remotePath, 0o755, false)) {
+                    if ($this->ssh2->sftpStat($sftp, $prefixedPath) === false
+                        && ! $this->ssh2->sftpMkdir($sftp, $prefixedPath, 0o755, false)) {
                         throw new RemoteFilesystemException(
-                            'uploadDirectory(): unable to create remote directory ' . $remotePath,
+                            'uploadDirectory(): unable to create remote directory ' . $prefixedPath,
                         );
                     }
                     $this->uploadDirectoryRecurse(
@@ -1979,12 +1989,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             // policy first, then delegate to upload().
             try {
                 if ($onConflict !== ConflictPolicy::Overwrite
-                    && $this->ssh2->sftpStat($sftp, $remotePath) !== false) {
+                    && $this->ssh2->sftpStat($sftp, $prefixedPath) !== false) {
                     if ($onConflict === ConflictPolicy::Skip) {
                         $skipped[] = $localPath;
                         $this->log('debug', 'SFTP upload directory skipped existing', [
                             'local' => $localPath,
-                            'remote' => $remotePath,
+                            'remote' => $prefixedPath,
                         ]);
 
                         continue;
@@ -1992,7 +2002,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
                     // ConflictPolicy::Fail
                     throw new RemoteFilesystemException(
-                        'uploadDirectory(): refusing to overwrite existing remote file ' . $remotePath
+                        'uploadDirectory(): refusing to overwrite existing remote file ' . $prefixedPath
                         . ' (ConflictPolicy::Fail)',
                     );
                 }
