@@ -170,8 +170,8 @@ conservative side of every choice:
 
 | Setting                       | Default                                | Why                                                       |
 |-------------------------------|----------------------------------------|-----------------------------------------------------------|
-| `fingerprintAlgorithm`        | `Sha256`                               | SHA-1 / MD5 are accepted for legacy peers but not chosen  |
-| `fingerprintEncoding`         | `Hex` (lowercase, no separators)       | Easy to compare against `ssh-keyscan` output              |
+| `fingerprintAlgorithm`        | `Sha256`                               | SHA-1 / MD5 are accepted for legacy peers but not chosen. Needs ext-ssh2 ≥ 1.6.1: an older ext-ssh2 refuses a SHA-256 pin with `ConfigurationException` instead of comparing another digest |
+| `fingerprintEncoding`         | `Hex` (any case; `:` separators and an `MD5:`/`SHA1:`/`SHA256:` label allowed) | The form fingerprints are usually written in. `ssh-keyscan` prints keys, not fingerprints: README § Host-key fingerprint verification shows how to get the hex digest |
 | `onUnknownHost` (with `knownHostsFile`) | `Reject`                     | Unknown host = refuse, not "trust silently"               |
 | Atomic upload                 | on                                     | No half-written destinations on crash                     |
 | `makeDirectory()` mode        | `0o755`                                | Writable only by owner                                    |
@@ -240,10 +240,11 @@ Mentioned here so a "missing feature" report can be triaged as
   `ssh(1)` would read back. OpenSSH silently skips unknown keytypes, so
   coexistence in the same file is safe.
 - **The host-key fingerprint we hash for `known_hosts` is SHA-1, not
-  SHA-256.** `SSH2_FINGERPRINT_SHA256` only appears in libssh2 ≥ 1.9;
-  the library's floor is `ext-ssh2 >= 1.4` against libssh2 ≥ 1.10 but
-  some shipping packages still build against older libssh2. The
-  `sha1-fpr` keytype documents this explicitly. (The
-  `expectedFingerprint` parameter to `connect()` accepts whatever
-  algorithm/encoding pair the caller picks — SHA-256 hex is the
-  default there.)
+  SHA-256.** `SSH2_FINGERPRINT_SHA256` is an ext-ssh2 flag that only
+  exists from ext-ssh2 1.6.1 on, and the library's floor is
+  `ext-ssh2 >= 1.4`. The `sha1-fpr` keytype documents this explicitly.
+  (The `expectedFingerprint` parameter to `connect()` takes the
+  algorithm/encoding pair the caller picks; SHA-256 hex is the default
+  there, and with ext-ssh2 older than 1.6.1 a SHA-256 pin is refused
+  with `ConfigurationException` before any session is opened, so pin
+  with `FingerprintAlgorithm::Sha1` on those.)

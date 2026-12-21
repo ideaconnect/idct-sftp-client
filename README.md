@@ -93,7 +93,9 @@ $client->connect(
     host: 'sftp.example.com',
     port: 22,
     timeoutSeconds: 5,
-    expectedFingerprint: 'a1b2c3...your sha1 hex...',
+    // The SHA-256 of the server's host key, 64 hex digits (needs ext-ssh2 >= 1.6.1;
+    // see "Host-key fingerprint verification" for SHA-1 and how to get the digest).
+    expectedFingerprint: 'a487788923aec6567d71195c0560044c5a354f89af6e1d4ef803645e8301cf16',
 );
 
 $client->upload('/local/path/file.bin', '/remote/incoming/file.bin');
@@ -185,14 +187,53 @@ $client->connect(
     'sftp.example.com',
     22,
     timeoutSeconds: 5,
-    expectedFingerprint: '5b:32:...:...',
+    expectedFingerprint: 'a487788923aec6567d71195c0560044c5a354f89af6e1d4ef803645e8301cf16',
     fingerprintAlgorithm: FingerprintAlgorithm::Sha256,   // default
     fingerprintEncoding:  FingerprintEncoding::Hex,       // default
 );
+
+// With ext-ssh2 older than 1.6.1, pin the SHA-1 instead:
+$client->connect(
+    'sftp.example.com',
+    22,
+    expectedFingerprint: '6F:CE:65:A2:47:22:3C:67:AF:7F:69:55:3D:BF:B7:28:DC:23:84:FC',
+    fingerprintAlgorithm: FingerprintAlgorithm::Sha1,
+);
 ```
 
-A mismatch immediately disconnects and throws `ConnectionException` — the
-auth handshake never starts.
+The pin is the digest of the server's host key blob:
+
+- `FingerprintEncoding::Hex` (default): 32, 40 or 64 hex digits for `Md5`,
+  `Sha1` or `Sha256`. Letter case does not matter, `:` separators are
+  allowed, and so is one leading label of the chosen algorithm (`MD5:`,
+  `SHA1:`, `SHA256:`), so `ssh-keygen -l -E md5`'s `MD5:10:7c:...` works
+  as printed.
+- `FingerprintEncoding::Raw`: the 16, 20 or 32 raw bytes, compared byte for
+  byte.
+- `FingerprintAlgorithm::Sha256` (default) needs **ext-ssh2 1.6.1 or later**,
+  the first release with `SSH2_FINGERPRINT_SHA256`. With an older ext-ssh2,
+  `connect()` refuses a SHA-256 pin with `ConfigurationException` before it
+  opens a session; use `FingerprintAlgorithm::Sha1` there.
+- OpenSSH's default `SHA256:<base64>` form (`ssh-keygen -l`) is not hex and
+  is refused with a `ConfigurationException` that says so.
+
+One way to get the hex digest of a server's key (check it out of band, for
+example on the server itself, before you trust it):
+
+```bash
+ssh-keyscan -t ed25519 -p 22 sftp.example.com 2>/dev/null | awk '$2 == "ssh-ed25519" {print $3}' | base64 -d | sha256sum
+# sha1sum for FingerprintAlgorithm::Sha1. The same digest the server shows with
+# `ssh-keygen -l -E sha256 -f /etc/ssh/ssh_host_ed25519_key.pub`, in base64 there.
+```
+
+The key type you hash must be the one the session negotiates:
+`SecurityProfile::Modern` accepts only `ssh-ed25519` host keys; without a
+profile, libssh2 picks from the server's keys.
+
+A wrong pin of the right shape disconnects and throws `ConnectionException`
+— the auth handshake never starts. A pin of the wrong shape (or a SHA-256
+pin without ext-ssh2 1.6.1) throws `ConfigurationException` before
+connecting, and is not retried.
 
 For persistent host pinning across runs, use an OpenSSH-format
 `known_hosts` file:
@@ -213,8 +254,8 @@ On subsequent connects the entry is matched. A key change at the same
 host raises `ConnectionException` regardless of policy — mismatch is
 always treated as a MITM signal.
 
-> **Why SHA-1, not SHA-256:** `SSH2_FINGERPRINT_SHA256` only ships in
-> libssh2 ≥ 1.9; the library's floor is `ext-ssh2 >= 1.4`. The
+> **Why SHA-1, not SHA-256:** `SSH2_FINGERPRINT_SHA256` only exists from
+> ext-ssh2 1.6.1 on; the library's floor is `ext-ssh2 >= 1.4`. The
 > `sha1-fpr` keytype is non-standard but OpenSSH skips unknown keytypes
 > when reading the file, so the file remains safe to share with
 > `ssh(1)`'s own entries. Details in
@@ -222,7 +263,10 @@ always treated as a MITM signal.
 
 > **Verified by Behat:** [`known-hosts.feature`](tests/functional/features/known-hosts.feature)
 > (TOFU first connect + repeat connect, Reject on unknown host, tampered mismatch).
-> Fingerprint mismatch via `expectedFingerprint`: [`connect.feature`](tests/functional/features/connect.feature).
+> `expectedFingerprint`: [`connect.feature`](tests/functional/features/connect.feature)
+> (the server's real SHA-1 in upper case with colons, its real SHA-256 with the
+> defaults — connects on ext-ssh2 1.6.1, `ConfigurationException` before it — and
+> a mismatch).
 
 ## Operations
 
@@ -601,7 +645,7 @@ All errors are typed exceptions extending `IDCT\Networking\Ssh\Exception\SshExce
 
 | Exception                    | When                                          |
 |------------------------------|-----------------------------------------------|
-| `ConfigurationException`     | Missing credentials, bad mode, invalid key path |
+| `ConfigurationException`     | Missing credentials, bad mode, invalid key path, a fingerprint pin of the wrong shape or one the loaded ext-ssh2 cannot compute |
 | `ConnectionException`        | TCP/handshake failure, fingerprint mismatch, no SFTP session yet, login directory not reported |
 | `AuthenticationException`    | `ssh2_auth_*` rejected the credentials        |
 | `TransferException`          | Upload / download / SCP failure               |

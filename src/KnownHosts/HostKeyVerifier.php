@@ -14,9 +14,9 @@ use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
  * `knownHostsFile` argument is set. The verifier:
  *
  *  1. Reads the server's SHA-1 fingerprint from the live SSH session
- *     (SHA-1 because `SSH2_FINGERPRINT_SHA256` is libssh2 ≥ 1.9 and
- *     this library's floor is older — see `KnownHostsFile` "Why
- *     SHA-1" docblock).
+ *     (SHA-1 because `SSH2_FINGERPRINT_SHA256` exists only from ext-ssh2
+ *     1.6.1 on and this library's floor is older — see `KnownHostsFile`
+ *     "Why SHA-1" docblock).
  *  2. Looks the host up in the file via
  *     {@see KnownHostsFile::verifyHost()}.
  *  3. On `Trusted`: returns a {@see HostKeyVerification} carrying the
@@ -49,9 +49,10 @@ final class HostKeyVerifier
         UnknownHostPolicy $onUnknownHost,
         Ssh2FunctionsInterface $ssh2,
     ): HostKeyVerification {
-        // Hard-coded SHA-1 + HEX (= 1 | 0 = 1). libssh2 < 1.9 doesn't
-        // ship the SHA-256 fingerprint constant; we ship against the
-        // older floor. See KnownHostsFile's "Why SHA-1" docblock.
+        // Hard-coded SHA-1 + HEX: ext-ssh2's SSH2_FINGERPRINT_SHA1 (1) |
+        // SSH2_FINGERPRINT_HEX (0), which every supported ext-ssh2 has.
+        // SSH2_FINGERPRINT_SHA256 exists only from ext-ssh2 1.6.1 on. See
+        // KnownHostsFile's "Why SHA-1" docblock.
         $fp = $ssh2->fingerprint($session, 1);
         if ($fp === false) {
             throw new ConnectionException(\sprintf(

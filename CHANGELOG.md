@@ -67,7 +67,61 @@
     `Could not move the upload into place at ...`); message text is not
     part of the covered surface (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 
+* Host-key pinning with `connect()`'s `expectedFingerprint` works with
+  the documented defaults (#33). `connect()` passed
+  `FingerprintAlgorithm->value | FingerprintEncoding->value` to
+  `ssh2_fingerprint()`, and the default `Sha256` (`2`) is ext-ssh2's
+  `SSH2_FINGERPRINT_RAW`: every ext-ssh2 release returned the 16 raw
+  bytes of the MD5 digest for it, so a SHA-256 pin never matched, and
+  the mismatch message and the `actual` log context held binary. The
+  client now asks the ext-ssh2 adapter for the real flags (`Sha256` is
+  `SSH2_FINGERPRINT_SHA256`, `4`, new in ext-ssh2 1.6.1), and checks a
+  pin before the retry loop and before any session is opened.
+  - Who sees a change: everyone who sets `expectedFingerprint`.
+    - With ext-ssh2 1.6.1 or later, a SHA-256 pin (the default
+      algorithm) now connects.
+    - With an older ext-ssh2, a SHA-256 pin is refused at once with
+      `ConfigurationException` naming ext-ssh2 1.6.1 and
+      `FingerprintAlgorithm::Sha1`, instead of a
+      `ConnectionException` after the retries.
+    - `Hex` pins may be written in any letter case, with `:`
+      separators and one leading label of the algorithm (`MD5:`,
+      `SHA1:`, `SHA256:`), so `ssh-keygen -l -E md5`'s output and the
+      README's colon form work as printed.
+  - What stops working: a pin of the raw MD5 bytes under the `Sha256`
+    label, the only pin the default accepted so far. It is now a
+    `ConfigurationException` (a SHA-256 pin is 64 hex digits); pass
+    `FingerprintAlgorithm::Md5` with `FingerprintEncoding::Raw` for it.
+  - A pin of the wrong shape is a `ConfigurationException` before
+    connecting: a `Hex` pin must be exactly 32, 40 or 64 hex digits for
+    `Md5`, `Sha1` or `Sha256`, and a `Raw` pin exactly 16, 20 or 32
+    bytes. OpenSSH's `SHA256:<base64>` form (`ssh-keygen -l`) is
+    refused with a message that asks for the hex digest. A
+    `ConfigurationException` is never retried.
+  - `Raw` pins are compared byte for byte; they used to be lowercased
+    on both sides like hex.
+  - The mismatch message and its log context hold lowercase hex only
+    (`bin2hex()` of a raw digest).
+  - The enum values do not change (`Md5 = 0`, `Sha1 = 1`,
+    `Sha256 = 2`; `Hex = 0`, `Raw = 2`): they are this library's
+    identifiers, not ext-ssh2 flags. Code that passes `->value` to
+    `ssh2_fingerprint()` itself has the same bug.
+  - `Ssh2FunctionsInterface` (internal, see
+    [COMPATIBILITY.md](COMPATIBILITY.md)) has a new method,
+    `fingerprintFlags()`: a custom implementation of that test seam
+    needs it.
+  - `examples/04-retry-policy.php` defines its decorator again: it
+    lacked `sftpRealpath()` and the new method, so PHP refused the
+    class.
+
 ### Testing & CI
+
+* Functional suite: `connect.feature` pins the fixture's real host key,
+  read with `ssh-keyscan`, under `SecurityProfile::Modern`: its SHA-1 in
+  upper case with colons connects, and its SHA-256 with the defaults
+  connects where ext-ssh2 has `SSH2_FINGERPRINT_SHA256` and is refused
+  with `ConfigurationException` otherwise (the step prints which).
+  The mismatch scenario uses a wrong 40-digit SHA-1 pin (#33).
 
 * Functional suite: `atomic-and-resume.feature` replaces an existing
   file with `upload()`, `uploadStream()` and `resumeUpload()` on both
