@@ -90,6 +90,19 @@ Feature: README examples — every documented code sample backed by a scenario
     When I upload "abs.txt" to "/data/abs.txt"
     Then the remote file "/data/abs.txt" contains "absolute-target"
 
+  Scenario: a relative remote path names the same file for every call
+    Given the remote directory "idct-rel" is empty
+    And I have a local file "rel.txt" containing "relative-35"
+    When I create directory "idct-rel"
+    And I upload "rel.txt" to "idct-rel/rel.txt"
+    Then the remote file "idct-rel/rel.txt" contains "relative-35"
+    When I stat "idct-rel/rel.txt"
+    Then the stat result reports size 11
+    When I check fileExists for "idct-rel/rel.txt"
+    Then fileExists returns true
+    When I getFileList "idct-rel"
+    Then the file list contains exactly: rel.txt
+
   # ─── README § Logging — setLogContext ──────────────────────────────
 
   Scenario: setLogContext merges static fields into every record
