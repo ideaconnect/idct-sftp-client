@@ -39,8 +39,14 @@
   only outside the prefix), and `onConflict: Skip` / `Fail` looked at a
   file outside the prefix instead of the one about to be written.
   - Who sees a change: callers of `uploadDirectory()` with
-    `setRemotePrefix()` set and a relative `$remoteDir`. An absolute
-    `$remoteDir`, or no prefix set, sees no change.
+    `setRemotePrefix()` set and a relative `$remoteDir` see their
+    directories, conflict check and files land together. An absolute
+    `$remoteDir` sees no change. With no prefix set, a local
+    subdirectory whose name the path rules reject (a CR, an LF, another
+    control character, ...) is now one failure for that directory under
+    `bestEffort` (or the same `InvalidPathException`, raised before its
+    `sftpMkdir()`) instead of being created on the server under its raw
+    name and failing each file inside it.
   - `setRemotePrefix()`'s docblock and the README now name the six
     methods (plus `uploadDirectory()`) the prefix reaches; it never
     applied to the other twelve.

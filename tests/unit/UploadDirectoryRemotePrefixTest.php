@@ -7,11 +7,13 @@ namespace IDCT\Networking\Ssh\Tests;
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
 use IDCT\Networking\Ssh\Directory\ConflictPolicy;
+use IDCT\Networking\Ssh\Directory\DirectoryFailure;
 use IDCT\Networking\Ssh\Directory\DownloadResult;
 use IDCT\Networking\Ssh\Directory\EntryType;
 use IDCT\Networking\Ssh\Directory\RemoteEntry;
 use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
 use IDCT\Networking\Ssh\Directory\UploadResult;
+use IDCT\Networking\Ssh\Exception\InvalidPathException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\SftpClient;
@@ -51,6 +53,9 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(\IDCT\Networking\Ssh\Exception\SshException::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Exception\ConnectionException::class)]
 #[UsesClass(RemoteFilesystemException::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Exception\ConfigurationException::class)]
+#[UsesClass(InvalidPathException::class)]
+#[UsesClass(DirectoryFailure::class)]
 #[UsesClass(RemoteEntry::class)]
 #[UsesClass(EntryType::class)]
 #[UsesClass(UploadResult::class)]
@@ -227,6 +232,53 @@ final class UploadDirectoryRemotePrefixTest extends TestCase
         $this->expectException(RemoteFilesystemException::class);
         $this->expectExceptionMessage('unable to create remote directory pfx/tree/sub');
         $client->uploadDirectory($local, 'tree');
+    }
+
+    // ─── a rejected local entry name is its own failure, not an abort
+    //     of the whole call (PR #48 review, finding 1) ─────────────────
+
+    public function testBestEffortRecordsAFailureForOneRejectedFileInsteadOfAbortingTheWholeCall(): void
+    {
+        $local = $this->localTree();
+        file_put_contents($local . "/bad\nname.txt", 'nope');
+        $client = $this->connectedClient();
+
+        $result = $client->uploadDirectory($local, 'tree', bestEffort: true);
+
+        self::assertSame(2, $result->filesTransferred);
+        self::assertCount(1, $result->failures);
+        self::assertSame($local . "/bad\nname.txt", $result->failures[0]->path);
+        self::assertSame(InvalidPathException::class, $result->failures[0]->exceptionClass);
+    }
+
+    public function testDefaultPoliciesSkipARejectedSymlinkNameWithoutThrowing(): void
+    {
+        $local = $this->localTree();
+        symlink($local . '/top.txt', $local . "/lnk\r");
+        $client = $this->connectedClient();
+
+        $result = $client->uploadDirectory($local, 'tree');
+
+        self::assertContains($local . "/lnk\r", $result->skipped);
+        self::assertSame([], $result->failures);
+    }
+
+    public function testBestEffortRecordsAFailureForOneRejectedSubdirectoryNameInsteadOfItsFiles(): void
+    {
+        $local = $this->localTree();
+        mkdir($local . "/bad\x01dir", 0o755, true);
+        file_put_contents($local . "/bad\x01dir/inner.txt", 'inner');
+        $client = $this->connectedClient();
+
+        $result = $client->uploadDirectory($local, 'tree', bestEffort: true);
+
+        self::assertSame(2, $result->filesTransferred);
+        self::assertCount(1, $result->failures);
+        self::assertSame($local . "/bad\x01dir", $result->failures[0]->path);
+        self::assertSame(InvalidPathException::class, $result->failures[0]->exceptionClass);
+        foreach ($this->mkdirPaths as $p) {
+            self::assertStringNotContainsString("bad\x01dir", $p);
+        }
     }
 
     // ─── uploadStream() and resumeUpload() also apply the prefix ──────

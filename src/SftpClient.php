@@ -1915,11 +1915,6 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
             $localPath = $info->getPathname();
             $remotePath = $remoteDir . '/' . str_replace(\DIRECTORY_SEPARATOR, '/', $info->getBasename());
-            // $remotePath stays unprefixed for the recursion and for
-            // upload() (which applies the prefix itself); only the direct
-            // sftpStat()/sftpMkdir() calls below and the conflict check
-            // need the prefixed form.
-            $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
             $isLink = $info->isLink();
 
             // Symlink policy gate — Skip records and bails; Follow lets
@@ -1956,6 +1951,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
 
                 try {
+                    // Computed inside the try so that a local name the
+                    // path rules reject becomes this entry's own
+                    // failure (or a rethrow when !$bestEffort), not an
+                    // abort of the whole call. $remotePath itself stays
+                    // unprefixed for the recursion; upload() applies
+                    // the prefix on its own, and joining twice would
+                    // double it for a relative prefix.
+                    $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
                     if ($this->ssh2->sftpStat($sftp, $prefixedPath) === false
                         && ! $this->ssh2->sftpMkdir($sftp, $prefixedPath, 0o755, false)) {
                         throw new RemoteFilesystemException(
@@ -1988,6 +1991,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             // File (or symlink-to-file under Follow): apply conflict
             // policy first, then delegate to upload().
             try {
+                // See the directory branch above: computed inside the
+                // try so that a rejected path becomes this file's own
+                // failure, not an abort of the whole call.
+                $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
                 if ($onConflict !== ConflictPolicy::Overwrite
                     && $this->ssh2->sftpStat($sftp, $prefixedPath) !== false) {
                     if ($onConflict === ConflictPolicy::Skip) {
