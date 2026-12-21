@@ -986,12 +986,14 @@ final class SftpContext implements Context
         $entries = $this->requireClient()->getFileList($dir, includeDotEntries: true);
         $partials = array_filter(
             $entries,
-            static fn(string $name): bool => str_contains($name, '.partial-') || str_ends_with($name, '.resume'),
+            static fn(string $name): bool => str_contains($name, '.partial-')
+                || str_contains($name, '.backup-')
+                || str_ends_with($name, '.resume'),
         );
         Assert::assertSame(
             [],
             array_values($partials),
-            'Expected no .partial-* / .resume sibling files; found: ' . implode(', ', $partials),
+            'Expected no .partial-* / .backup-* / .resume sibling files; found: ' . implode(', ', $partials),
         );
     }
 
@@ -1188,6 +1190,16 @@ final class SftpContext implements Context
         Assert::assertNull(
             $this->lastError,
             'Expected successful connection, got: ' . ($this->lastError?->getMessage() ?? ''),
+        );
+    }
+
+    #[Then('/^no error is reported$/')]
+    public function noErrorReported(): void
+    {
+        Assert::assertNull(
+            $this->lastError,
+            'Expected no error, got: '
+                . ($this->lastError === null ? '' : $this->lastError::class . ': ' . $this->lastError->getMessage()),
         );
     }
 

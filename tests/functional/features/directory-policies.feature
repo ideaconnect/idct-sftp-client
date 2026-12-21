@@ -30,17 +30,24 @@ Feature: Directory operation policies (Conflict / Symlink / bestEffort)
     When I uploadDirectory "src" to "/data/dest" with policies "onConflict=Fail"
     Then a filesystem error is reported
 
-  # NOTE: Overwrite is the default ConflictPolicy, but actual overwrite
-  # behaviour against atmoz/sftp depends on the server's SSH_FXP_RENAME
-  # support (default OpenSSH SFTP follows draft-04 and refuses RENAME
-  # over an existing path unless the `posix-rename@openssh.com`
-  # extension is in use, which ext-ssh2's `ssh2_sftp_rename` does not
-  # currently negotiate). Atomic-rename overwrite is therefore a
-  # server-config detail, not a client-policy detail; the unit-level
-  # coverage in `DirectoryPolicyTest::testUploadDirectoryOverwriteRemainsDefault`
-  # locks down the client side. The Skip / Fail / bestEffort cases
-  # below DO live in this layer because they're policy decisions the
-  # client makes itself, before any rename happens.
+  # Overwrite is the default. Both fixtures refuse a plain SFTP rename
+  # onto an existing file, so this scenario goes through the client's
+  # replace sequence (move the old file aside, rename the partial into
+  # place, delete the old file) for a.txt and through a plain rename
+  # for b.txt.
+  Scenario: uploadDirectory with onConflict=Overwrite replaces pre-existing remote files
+    Given the remote file "/data/dest/a.txt" already contains "OLD"
+    And I have a local directory "src" with files:
+      | path  | contents |
+      | a.txt | NEW      |
+      | b.txt | BB       |
+    When I uploadDirectory "src" to "/data/dest" with policies "onConflict=Overwrite"
+    Then the upload result reports 2 files and 5 bytes transferred
+    And the upload result reports 0 failures
+    And the remote file "/data/dest/a.txt" contains "NEW"
+    And the remote file "/data/dest/b.txt" contains "BB"
+    When I getFileList "/data/dest" with dot entries
+    Then the file list contains exactly: ., .., a.txt, b.txt
 
   Scenario: downloadDirectory with onConflict=Skip leaves pre-existing local files alone
     Given the remote file "/data/src/a.txt" already contains "remote-A"

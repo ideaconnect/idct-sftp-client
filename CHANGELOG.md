@@ -30,7 +30,53 @@
     [COMPATIBILITY.md](COMPATIBILITY.md)) has a new method,
     `sftpRealpath()`: a custom implementation of that test seam needs it.
 
+* Atomic uploads replace an existing file on servers that refuse to
+  rename onto one (#34). A stock OpenSSH server refuses a plain SFTP
+  rename onto an existing file, and ext-ssh2 cannot send the
+  `posix-rename@openssh.com` request that would replace it, so with the
+  default settings every upload to a path that already held a file
+  failed with `TransferException` (`rename of partial ... failed`).
+  When that rename fails now and the destination is a regular file, the
+  client moves it to a hidden `.{basename}.backup-{hex}` sibling, renames
+  the partial into place and deletes the backup. If the second rename
+  fails, the old file is moved back; if that fails too, the exception
+  message names the backup's path. A directory at the destination is
+  never moved.
+  - Who sees a change: anyone who replaces files on an OpenSSH-based
+    server (both of this repository's test fixtures are) with the
+    defaults: `upload()`, `uploadStream()` and `resumeUpload()` onto an
+    existing file, and `uploadDirectory()` with its default
+    `ConflictPolicy::Overwrite`, which stopped at the first existing
+    file. They now replace it in one attempt.
+  - A refused rename is no longer retried. Its message held the
+    retryable `Failed to copy` fragment, so the default retry policy
+    sent the file six times (`upload()`, `uploadDirectory()`) or retried
+    five times with nothing left to send (`uploadStream()`,
+    `resumeUpload()`) before it gave up. The new messages hold none of
+    `RetryClassifier`'s fragments, so the call fails at once; the
+    fragment list itself is unchanged. `resumeUpload()` still keeps its
+    `.resume` partial after a failure, and a later call only repeats the
+    rename.
+  - The extra requests (a stat, two renames, an unlink) happen only when
+    the first rename fails: a new destination costs nothing extra. The
+    destination is missing for the moment between the two renames but
+    never half-written. A backup that cannot be deleted is logged as a
+    warning (`SFTP backup cleanup failed`) and the upload still
+    succeeds.
+  - The `getMessage()` text of a rename failure changed (it starts with
+    `Could not move the upload into place at ...`); message text is not
+    part of the covered surface (see [COMPATIBILITY.md](COMPATIBILITY.md)).
+
 ### Testing & CI
+
+* Functional suite: `atomic-and-resume.feature` replaces an existing
+  file with `upload()`, `uploadStream()` and `resumeUpload()` on both
+  fixtures and lists the directory with its hidden entries to show that
+  no partial or backup is left, and an upload onto a directory leaves
+  the directory where it was. `directory-policies.feature` has an
+  `onConflict=Overwrite` scenario in place of the note that said stock
+  OpenSSH refuses the overwrite. The "no remote partial file is left
+  behind" step also looks for `.backup-` siblings (#34).
 
 * Functional suite: the `atmoz/sftp` fixture gives the user a home
   directory inside its chroot, so its SFTP session starts in
