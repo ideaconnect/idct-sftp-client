@@ -615,8 +615,11 @@ $client->upload('/var/sources/report.csv', 'q3/report.csv');  // → /uploads/q3
 $client->upload('/var/sources/report.csv', '/abs/dest.csv');  // → /abs/dest.csv (absolute bypasses prefix)
 ```
 
-`setRemotePrefix` is applied to BOTH sides of `rename()` (the original 0.x
-applied it only to the source — that was bug B6, fixed in 1.0).
+`setRemotePrefix` applies to the remote path of `upload()`, `uploadStream()`,
+`resumeUpload()`, `scpUpload()`, `uploadDirectory()` (its directories, its
+conflict check and its files), `remove()` and both sides of `rename()` (the
+original 0.x applied it only to the source of `rename()` — that was bug B6,
+fixed in 1.0). Every other method takes its remote path as given.
 
 A remote path that is still relative after the prefix is applied (no
 prefix set, or a relative prefix such as `incoming/`) is relative to the
@@ -625,8 +628,9 @@ in. That is the user's home directory on a stock OpenSSH server, and `/`
 in a chroot that has no home directory inside it. `sftp(1)` reads
 relative paths the same way. It holds for transfers, listings and
 `fileExists()` as well as for `stat()`, `rename()`, `remove()` and
-`makeDirectory()`, so a relative prefix `incoming/` means
-`<login directory>/incoming/`. Absolute paths are used as given. The
+`makeDirectory()`; for the calls that take the prefix, a relative
+prefix `incoming/` means `<login directory>/incoming/`. Absolute paths
+are used as given. The
 client asks the server for the login directory (SFTP `REALPATH .`) once
 per session, at the first relative path; when the server does not answer
 with an absolute path, the call fails with `ConnectionException`
@@ -644,9 +648,10 @@ attackers can't smuggle traversal *through* the prefix.
 > (T1 traversal / T3 CR-LF / T4 length / T5 dot-component / T6 prefix bypass against the live atmoz/sftp container),
 > [`readme.feature → setRemotePrefix applies to relative paths`](tests/functional/features/readme.feature),
 > [`readme.feature → an absolute remote path bypasses the remote prefix (T6 contract)`](tests/functional/features/readme.feature),
-> [`readme.feature → a relative remote path names the same file for every call`](tests/functional/features/readme.feature).
+> [`readme.feature → a relative remote path names the same file for every call`](tests/functional/features/readme.feature),
+> [`readme.feature → uploadDirectory with a remote prefix makes its directories under the prefix`](tests/functional/features/readme.feature).
 > **Unit tests:** [`PathValidatorTest`](tests/unit/PathValidatorTest.php) + [`Path/PathValidatorPropertyTest`](tests/unit/Path/PathValidatorPropertyTest.php) (T2 null-byte and other byte-level cases — `.feature` files can't carry those bytes literally),
-> [`RelativeRemotePathTest`](tests/unit/RelativeRemotePathTest.php) (relative paths and the login directory).
+> [`RelativeRemotePathTest`](tests/unit/RelativeRemotePathTest.php) (relative paths and the login directory), [`UploadDirectoryRemotePrefixTest`](tests/unit/UploadDirectoryRemotePrefixTest.php) (uploadDirectory() under a remote prefix, and the other methods' reach).
 
 The local prefix applies to the local **destination** of the download
 calls only: `download()`, `resumeDownload()`, `scpDownload()` (the local
