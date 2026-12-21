@@ -3,15 +3,15 @@
  * 04 — custom RetryPolicyInterface
  *
  * Replaces the default ExponentialBackoffRetryPolicy with one that
- * prints every retry decision, then triggers a transient failure on
- * the FIRST upload attempt only — the second attempt succeeds and the
- * file lands.
+ * prints every retry decision, then makes the FIRST connect attempt
+ * fail: connect() is retried once and succeeds, and the upload after
+ * it runs normally.
  *
- * The transient is simulated by wrapping the Ssh2FunctionsInterface
- * with a decorator that returns false for sftpRename on the first
- * call only. That matches the "Failed to copy local stream to remote
- * file: ... (rename of partial ...)" message that the retry allowlist
- * recognises as transient.
+ * The failure is simulated by wrapping the Ssh2FunctionsInterface
+ * with a decorator whose connect() returns false on the first call
+ * only. SftpClient turns that into a ConnectionException ("Could not
+ * connect to ..."), and every ConnectionException is retryable, so
+ * the client asks the policy for a delay and connects again.
  */
 
 declare(strict_types=1);
@@ -38,26 +38,26 @@ $verbosePolicy = new class implements RetryPolicyInterface {
     }
 };
 
-$transientRename = new class (new Ssh2Functions()) implements Ssh2FunctionsInterface {
-    private int $renameCallCount = 0;
+$transientConnect = new class (new Ssh2Functions()) implements Ssh2FunctionsInterface {
+    private int $connectCallCount = 0;
 
     public function __construct(private Ssh2FunctionsInterface $inner) {}
 
-    public function sftpRename(mixed $sftp, string $from, string $to): bool
+    public function connect(string $host, int $port, ?array $methods = null, ?array $callbacks = null): mixed
     {
-        $this->renameCallCount++;
-        if ($this->renameCallCount === 1) {
-            echo "  injecting transient sftpRename failure (call #1)\n";
+        $this->connectCallCount++;
+        if ($this->connectCallCount === 1) {
+            echo "  injecting transient connect failure (call #1)\n";
 
             return false;
         }
-        echo "  passing sftpRename through (call #{$this->renameCallCount})\n";
+        echo "  passing connect through (call #{$this->connectCallCount})\n";
 
-        return $this->inner->sftpRename($sftp, $from, $to);
+        return $this->inner->connect($host, $port, $methods, $callbacks);
     }
 
-    public function connect(string $host, int $port, ?array $methods = null, ?array $callbacks = null): mixed
-    { return $this->inner->connect($host, $port, $methods, $callbacks); }
+    public function sftpRename(mixed $sftp, string $from, string $to): bool
+    { return $this->inner->sftpRename($sftp, $from, $to); }
     public function fingerprintFlags(FingerprintAlgorithm $algorithm, FingerprintEncoding $encoding): ?int
     { return $this->inner->fingerprintFlags($algorithm, $encoding); }
     public function fingerprint(mixed $session, int $flags): string|false
@@ -85,16 +85,18 @@ $transientRename = new class (new Ssh2Functions()) implements Ssh2FunctionsInter
 };
 
 $s = idct_example_settings();
-$client = new SftpClient(false, $transientRename, $verbosePolicy);
+$client = new SftpClient(false, $transientConnect, $verbosePolicy);
 $client->setCredentials(Credentials::withPassword($s['user'], $s['pass']));
+idct_example_section('connect — expect 1 retry, then success');
 $client->connect($s['host'], $s['port']);
+echo "connect completed.\n";
 
 $tmp = sys_get_temp_dir() . '/idct-example-04-' . bin2hex(random_bytes(4));
 mkdir($tmp);
 $local = $tmp . '/transient.bin';
 file_put_contents($local, "retried successfully");
 
-idct_example_section('upload — expect 1 retry, then success');
+idct_example_section('upload');
 $client->upload($local, '/data/example-04-transient.bin');
 echo "upload completed.\n";
 
