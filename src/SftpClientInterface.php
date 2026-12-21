@@ -79,9 +79,16 @@ interface SftpClientInterface
     public function getAuthFailureRateLimiter(): ?AuthFailureRateLimiter;
 
     /**
-     * Prefix prepended to every LOCAL path passed to upload / download /
-     * directory helpers. Absolute paths (those starting with `/`) bypass
-     * the prefix. Pass `''` to disable.
+     * Prefix for the LOCAL destination of the download calls:
+     * {@see download()}, {@see resumeDownload()} and {@see scpDownload()}
+     * (the local name, or the remote basename it defaults to) and
+     * {@see downloadDirectory()} (`$localDir`). A relative local path gets
+     * the prefix prepended verbatim, with no separator added (`/tmp/local-`
+     * and `x.bin` give `/tmp/local-x.bin`); an absolute one (starting with
+     * `/`) bypasses the prefix. An upload's local source
+     * ({@see upload()}, {@see resumeUpload()}, {@see scpUpload()},
+     * {@see uploadDirectory()}) never takes the prefix: it is used as
+     * given. Pass `''` to disable.
      */
     public function setLocalPrefix(string $prefix): self;
 
@@ -290,6 +297,10 @@ interface SftpClientInterface
      * in), an absolute one is used as given. The local file name
      * defaults to the remote file's basename.
      *
+     * A relative local name (or that default) gets the local prefix
+     * prepended (see {@see setLocalPrefix()}); an absolute one is used as
+     * given.
+     *
      * @throws TransferException
      * @throws ConnectionException the server did not report the login directory a relative path needs
      */
@@ -324,6 +335,9 @@ interface SftpClientInterface
      * bypasses the prefix). A result that is still relative is relative
      * to the login directory (the directory the server starts the SFTP
      * session in); an absolute one is used as given.
+     *
+     * `$localFilePath` is used as given: the local prefix does not apply
+     * to it (see {@see setLocalPrefix()}).
      *
      * @throws TransferException
      * @throws ConnectionException the server did not report the login directory a relative path needs
@@ -430,6 +444,9 @@ interface SftpClientInterface
      * (each file goes through {@see upload()}). Per-file failures and skips
      * accumulate into the returned {@see UploadResult}.
      *
+     * `$localDir` is used as given: the local prefix does not apply to it
+     * (see {@see setLocalPrefix()}).
+     *
      * @param ConflictPolicy $onConflict What to do when the remote already
      *        has a file at the target path: `Overwrite` (default; the
      *        file is replaced the way {@see upload()} replaces one, see
@@ -468,6 +485,11 @@ interface SftpClientInterface
      * resolution across libssh2 versions); remote symlinks are always
      * skipped and logged at `notice` level when `Follow` was requested.
      *
+     * A relative `$localDir` gets the local prefix prepended (see
+     * {@see setLocalPrefix()}): directories, files and the conflict check
+     * all use `<prefix><localDir>`. An absolute one is used as given, and
+     * an empty one is refused.
+     *
      * @param ConflictPolicy $onConflict What to do when the local
      *        destination already has a file: `Overwrite` (default),
      *        `Skip` (recorded in {@see DownloadResult::$skipped}), or
@@ -477,7 +499,7 @@ interface SftpClientInterface
      * @param bool $bestEffort When `true`, per-file failures accumulate
      *        in {@see DownloadResult::$failures} instead of aborting.
      *
-     * @throws ConfigurationException invalid remote path, local dir unwritable, or `Fail`-policy conflict
+     * @throws ConfigurationException invalid remote path, empty or unwritable local dir, or `Fail`-policy conflict
      * @throws TransferException per-file failure (when `$bestEffort` is false)
      * @throws RemoteFilesystemException remote stat / readdir failed
      */

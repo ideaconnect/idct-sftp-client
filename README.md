@@ -648,6 +648,27 @@ attackers can't smuggle traversal *through* the prefix.
 > **Unit tests:** [`PathValidatorTest`](tests/unit/PathValidatorTest.php) + [`Path/PathValidatorPropertyTest`](tests/unit/Path/PathValidatorPropertyTest.php) (T2 null-byte and other byte-level cases — `.feature` files can't carry those bytes literally),
 > [`RelativeRemotePathTest`](tests/unit/RelativeRemotePathTest.php) (relative paths and the login directory).
 
+The local prefix applies to the local **destination** of the download
+calls only: `download()`, `resumeDownload()`, `scpDownload()` (the local
+name, or the remote basename it defaults to) and `downloadDirectory()`
+(`$localDir`). A relative local path gets the prefix prepended verbatim,
+with no separator added, so end a directory prefix with `/`; an absolute
+one (starting with `/`) is used as given. An upload's local path
+(`upload()`, `resumeUpload()`, `scpUpload()`, `uploadDirectory()`) never
+takes the prefix: a relative one is relative to PHP's working directory.
+
+```php
+$client->setLocalPrefix('/var/local/inbox/');
+
+$client->download('/uploads/report.csv');                     // → /var/local/inbox/report.csv (basename)
+$client->download('/uploads/report.csv', 'q3/report.csv');    // → /var/local/inbox/q3/report.csv
+$client->download('/uploads/report.csv', '/tmp/report.csv');  // → /tmp/report.csv (absolute bypasses prefix)
+$client->downloadDirectory('/uploads/q3', 'q3');              // → /var/local/inbox/q3/...
+$client->upload('report.csv', '/uploads/report.csv');         // reads ./report.csv, not /var/local/inbox/report.csv
+```
+
+> **Unit tests:** [`LocalPrefixTest`](tests/unit/LocalPrefixTest.php).
+
 ## Error handling
 
 All errors are typed exceptions extending `IDCT\Networking\Ssh\Exception\SshException`

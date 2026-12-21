@@ -83,8 +83,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private ?string $loginDirectory = null;
 
     /**
-     * Prepended verbatim to every LOCAL path. `''` disables prefixing.
-     * Absolute paths (those starting with `/`) bypass the prefix.
+     * Prepended verbatim to the relative LOCAL destination of
+     * {@see download()}, {@see resumeDownload()}, {@see scpDownload()} and
+     * {@see downloadDirectory()} (see {@see prefixedLocal()}). Absolute
+     * paths (those starting with `/`) bypass the prefix, and an upload's
+     * local source never takes it. `''` disables prefixing.
      */
     private string $localPrefix = '';
 
