@@ -224,8 +224,12 @@ final class StreamRetryTest extends TestCase
         $source = $this->unseekableSource($kind);
         FlakyRemoteStreamWrapper::$failWriteAt = 2;
         $warnings = [];
-        set_error_handler(static function (int $errno, string $message) use (&$warnings): bool {
-            if ((error_reporting() & $errno) === 0) {
+        // An error raised under `@` leaves only these levels in
+        // error_reporting() (PHPUnit's own handler tells them apart the
+        // same way): those are the ones the client suppressed on purpose.
+        $insuppressible = \E_ERROR | \E_PARSE | \E_CORE_ERROR | \E_COMPILE_ERROR | \E_USER_ERROR | \E_RECOVERABLE_ERROR;
+        set_error_handler(static function (int $errno, string $message) use (&$warnings, $insuppressible): bool {
+            if ((error_reporting() & ~$insuppressible) === 0) {
                 return false;
             }
             $warnings[] = $message;
