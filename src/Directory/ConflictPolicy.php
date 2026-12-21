@@ -16,9 +16,11 @@ namespace IDCT\Networking\Ssh\Directory;
 enum ConflictPolicy
 {
     /**
-     * Existing destination files are silently replaced. Default — atomic
-     * rename does this naturally on the upload side, and the local
-     * `wb` fopen truncates on the download side.
+     * Existing destination files are replaced. Default — on the upload
+     * side each file goes through the atomic upload's rename, which moves
+     * an existing regular file aside when the server refuses to rename
+     * onto it (a stock OpenSSH server does) and never replaces a
+     * directory; on the download side the local `wb` fopen truncates.
      */
     case Overwrite;
 

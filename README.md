@@ -258,8 +258,32 @@ $client->enableFileSizeVerification();           // post-transfer size check
 `upload()` is atomic by default: the bytes land in a hidden
 `.{basename}.partial-{uuid}` sibling, then `ssh2_sftp_rename`s onto the
 final path. Mid-transfer failures are best-effort cleaned up; nothing
-half-written ever appears at the destination filename. Disable on
-servers that reject overwrite-on-rename:
+half-written ever appears at the destination filename.
+
+Replacing an existing file takes more than that rename on most servers.
+A stock OpenSSH server (like any server that speaks SFTP version 3)
+refuses to rename onto an existing file, and ext-ssh2 cannot send the
+`posix-rename@openssh.com` request that would replace it in place. When
+that rename fails and the destination is a regular file, the client
+moves the old file to a hidden `.{basename}.backup-{hex}` sibling,
+renames the partial into place and deletes the backup. `upload()`,
+`uploadStream()`, `resumeUpload()` and `uploadDirectory()` all do this.
+
+- The destination is missing between the two renames, but it never
+  holds a half-written file. If the process or the connection dies in
+  that moment, the old file is in the `.{basename}.backup-{hex}`
+  sibling.
+- If the second rename fails, the old file is moved back and the call
+  throws. If moving it back fails too, the exception message names the
+  backup's path.
+- A directory, or anything else that is not a regular file, at the
+  destination is never moved: the call throws.
+- A refused rename is not retried: sending the file again gets the same
+  answer.
+- A new destination costs nothing extra: the extra requests happen only
+  when the first rename fails.
+
+Disable atomic uploads on servers where rename does not work at all:
 
 ```php
 $client->disableAtomicUploads();
@@ -291,9 +315,11 @@ Behaviour:
 
 > **Verified by Behat:**
 > [`atomic-and-resume.feature`](tests/functional/features/atomic-and-resume.feature)
-> (atomic round-trip, resume from server-side partial, resume download into a partial local, noop when already complete, **resume upload with explicit `offset:` arg**),
+> (atomic round-trip, **replacing an existing file with `upload()` / `uploadStream()` / `resumeUpload()`**, **an upload onto a directory leaves it alone**, resume from server-side partial, resume download into a partial local, noop when already complete, **resume upload with explicit `offset:` arg**),
+> [`directory-policies.feature → uploadDirectory with onConflict=Overwrite replaces pre-existing remote files`](tests/functional/features/directory-policies.feature),
 > [`readme.feature → disableAtomicUploads writes the destination directly (no partial)`](tests/functional/features/readme.feature).
-> **Unit tests:** [`AtomicUploadAndResumeTest`](tests/unit/AtomicUploadAndResumeTest.php).
+> **Unit tests:** [`AtomicUploadAndResumeTest`](tests/unit/AtomicUploadAndResumeTest.php),
+> [`AtomicReplaceTest`](tests/unit/AtomicReplaceTest.php).
 > **Runnable:** [`examples/03-resume-upload.php`](examples/03-resume-upload.php).
 
 ## Streaming uploads / downloads (incl. S3 sources)

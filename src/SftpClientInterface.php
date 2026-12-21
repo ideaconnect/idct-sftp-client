@@ -119,17 +119,29 @@ interface SftpClientInterface
 
     /**
      * Atomic uploads: write to a hidden `.partial-{uuid}` sibling first, then
-     * rename onto the final path. Enabled by default; disable for servers
-     * that reject overwrite-on-rename. SCP transfers are never atomic
-     * regardless of this flag — SCP is a one-shot push with no rename step.
+     * rename onto the final path. Enabled by default.
+     *
+     * A stock OpenSSH server refuses to rename onto an existing file. When
+     * that rename fails and the destination is a regular file, the client
+     * moves it to a hidden `.{basename}.backup-{hex}` sibling, renames the
+     * partial into place and deletes the backup. The destination is missing
+     * for that moment but never half-written; if the process dies in
+     * between, the old file is in the backup. When the second rename fails,
+     * the backup is moved back. A directory at the destination is never
+     * replaced, and a refused rename is not retried.
+     *
+     * SCP transfers are never atomic regardless of this flag — SCP is a
+     * one-shot push with no rename step.
      */
     public function enableAtomicUploads(): self;
 
     /**
      * Disable atomic uploads — bytes go straight to the final remote path
-     * with no `.partial` sibling. Required for servers that reject overwrite
-     * via rename (some legacy SFTP daemons). A crashed upload under this
-     * mode leaves a truncated file at the destination.
+     * with no `.partial` sibling. For servers where rename does not work at
+     * all; a server that only refuses to rename onto an existing file is
+     * handled with atomic uploads on (see {@see enableAtomicUploads()}). A
+     * crashed upload under this mode leaves a truncated file at the
+     * destination.
      */
     public function disableAtomicUploads(): self;
 
@@ -401,8 +413,9 @@ interface SftpClientInterface
      * accumulate into the returned {@see UploadResult}.
      *
      * @param ConflictPolicy $onConflict What to do when the remote already
-     *        has a file at the target path: `Overwrite` (default; atomic
-     *        rename does this naturally), `Skip` (record in
+     *        has a file at the target path: `Overwrite` (default; the
+     *        file is replaced the way {@see upload()} replaces one, see
+     *        {@see enableAtomicUploads()}), `Skip` (record in
      *        {@see UploadResult::$skipped}), or `Fail` (raise
      *        {@see RemoteFilesystemException}).
      * @param SymlinkPolicy $symlinks Whether to follow local symlinks.

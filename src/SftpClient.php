@@ -104,9 +104,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /**
      * When true (default), {@see upload()} writes to a hidden `.partial-{uuid}`
      * sibling first, then renames to the final path — see {@see partialPath()}
-     * and {@see doUpload()}. Servers that reject overwrite-on-rename can flip
-     * this off via {@see disableAtomicUploads()}; SCP transfers are never
-     * atomic (no temp+rename possible) regardless of this flag.
+     * and {@see doUpload()}. A server that refuses to rename onto an existing
+     * file gets the replace sequence of {@see renameIntoPlace()}. Servers
+     * where rename does not work at all can flip this off via
+     * {@see disableAtomicUploads()}; SCP transfers are never atomic (no
+     * temp+rename possible) regardless of this flag.
      */
     private bool $atomicUploads;
 
