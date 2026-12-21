@@ -252,6 +252,13 @@
   `pp` by chance, which failed the test on a correct `Credentials`
   object (#39).
 
+* The Behat suite now runs in strict mode, set in `behat.php`'s
+  `default` profile: a step with no definition or a pending step fails
+  the run, in CI and in `composer behat`. `behat --dry-run` now exits 1
+  even when every step is defined, so a check that a renamed step
+  still matches needs to read the dry run's summary line (`N steps (N
+  skipped)`, with no `undefined`), not its exit code (#52).
+
 ### Documentation
 
 * `CONTRIBUTING.md`'s changelog rule names a heading for each kind of
