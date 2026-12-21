@@ -10,6 +10,7 @@ use IDCT\Networking\Ssh\Exception\ConnectionException;
 use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
 use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
 use IDCT\Networking\Ssh\KnownHosts\HostKeyDecision;
+use IDCT\Networking\Ssh\KnownHosts\HostKeyVerifier;
 use IDCT\Networking\Ssh\KnownHosts\KnownHostsFile;
 use IDCT\Networking\Ssh\KnownHosts\UnknownHostPolicy;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
@@ -71,7 +72,9 @@ final class ConnectKnownHostsTest extends TestCase
         $this->ssh2->method('connect')->willReturn($this->session);
         $this->ssh2->method('authPassword')->willReturn(true);
         $this->ssh2->method('sftp')->willReturn($this->sftpHandle);
-        $this->ssh2->method('fingerprint')->willReturn(self::SERVER_FP);
+        // HostKeyVerifier::verify() asks for flags 1 (SHA-1 | HEX), the form
+        // a sha1-fpr known_hosts entry stores.
+        $this->ssh2->method('fingerprint')->with($this->session, 1)->willReturn(self::SERVER_FP);
     }
 
     protected function tearDown(): void
@@ -168,7 +171,7 @@ final class ConnectKnownHostsTest extends TestCase
 
         $ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
         $ssh2->method('connect')->willReturn($this->session);
-        $ssh2->method('fingerprint')->willReturn(false); // unreadable
+        $ssh2->method('fingerprint')->with($this->session, 1)->willReturn(false); // unreadable
         $ssh2->expects(self::once())->method('disconnect')->with($this->session)->willReturn(true);
 
         $client = new SftpClient(false, $ssh2, new NoRetryPolicy());
@@ -203,6 +206,39 @@ final class ConnectKnownHostsTest extends TestCase
             knownHostsFile: $path,
         );
         self::assertNotNull($client->getCredentials());
+    }
+
+    public function testVerifierFlagsOnlyANewEntryAsTofuAppended(): void
+    {
+        // A direct HostKeyVerifier::verify() call, bypassing SftpClient, so
+        // the returned HostKeyVerification is asserted on without a second
+        // connect()'s unrelated side effects.
+        $path = $this->tmpDir . '/direct';
+        file_put_contents($path, '');
+
+        $first = HostKeyVerifier::verify(
+            $this->session,
+            'example.com',
+            22,
+            $path,
+            UnknownHostPolicy::TrustOnFirstUse,
+            $this->ssh2,
+        );
+        self::assertTrue($first->tofuAppended);
+        self::assertSame(self::SERVER_FP, $first->fingerprint);
+
+        // The entry the first call appended makes the host Trusted now, so
+        // the second call must not flag it as a fresh TOFU append again.
+        $second = HostKeyVerifier::verify(
+            $this->session,
+            'example.com',
+            22,
+            $path,
+            UnknownHostPolicy::TrustOnFirstUse,
+            $this->ssh2,
+        );
+        self::assertFalse($second->tofuAppended);
+        self::assertSame(self::SERVER_FP, $second->fingerprint);
     }
 
     private function newClient(): SftpClient
