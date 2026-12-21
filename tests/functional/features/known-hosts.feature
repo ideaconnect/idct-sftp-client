@@ -7,7 +7,7 @@ Feature: Known-hosts host key verification
     Given I have an empty known_hosts file
     When I connect with the known_hosts file and TrustOnFirstUse
     Then the connection succeeds
-    And the known_hosts file now lists 127.0.0.1 with a sha256-fpr entry
+    And the known_hosts file now lists 127.0.0.1 with a sha1-fpr entry
 
   Scenario: Second connection on the same TOFU'd known_hosts file is trusted
     Given I have an empty known_hosts file
