@@ -140,6 +140,29 @@ final class AtomicReplaceTest extends TestCase
         self::assertSame(1, $this->attempts($progress));
     }
 
+    /**
+     * @return iterable<string, array{int}>
+     */
+    public static function regularFileModes(): iterable
+    {
+        yield '0600' => [0o600];
+        yield '0644' => [0o644];
+        yield '0755' => [0o755];
+        yield '0777' => [0o777];
+    }
+
+    #[DataProvider('regularFileModes')]
+    public function testReplacesARegularFileWhateverItsPermissionBits(int $mode): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        chmod($this->abs(self::FINAL), $mode);
+
+        $this->send('upload', 'NEW-CONTENT');
+
+        self::assertSame('NEW-CONTENT', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+    }
+
     #[DataProvider('uploadMethods')]
     public function testANewPathCostsOneRenameAndNoStatOfTheDestination(string $method): void
     {
