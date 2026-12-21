@@ -952,9 +952,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 $expectedSize,
             ));
         }
+        $start = ftell($stream);
         $this->retry(
             'uploadStream',
             fn(): true => $this->doUploadStream($stream, $remoteFilePath, $expectedSize, $progress),
+            fn(): bool => self::rewindForRetry($stream, $start),
         );
 
         return $this;
@@ -1053,10 +1055,35 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             throw new ConfigurationException('downloadStream(): $stream must be an open resource.');
         }
 
+        $start = ftell($stream);
+
         return $this->retry(
             'downloadStream',
             fn(): int => $this->doDownloadStream($remoteFilePath, $stream, $progress),
+            fn(): bool => self::rewindForRetry($stream, $start),
         );
+    }
+
+    /**
+     * Puts the caller's stream of {@see uploadStream()} or
+     * {@see downloadStream()} back where the call found it, so that a
+     * retry reads (or writes) it from there again. The stream is the one
+     * part of the transfer an attempt cannot open again.
+     *
+     * A stream still at `$start` (the failed attempt read or wrote no
+     * byte) is not sought, so a stream that cannot seek is still retried
+     * then: even a seek to its current position fails on such a stream.
+     *
+     * @param resource $stream
+     * @return bool false when the retry must not run: the start position
+     *              is unknown, or the stream moved and cannot seek back
+     */
+    private static function rewindForRetry(mixed $stream, int|false $start): bool
+    {
+        // `@`: fseek() on a stream that cannot seek (an HTTP or S3 body, a
+        // socket, a pipe) raises "Stream does not support seeking". Its -1
+        // is the signal: the caller then gets the attempt's own exception.
+        return $start !== false && (ftell($stream) === $start || @fseek($stream, $start) === 0);
     }
 
     /**
@@ -2522,6 +2549,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      *   (auth, config, path validation), propagate immediately.
      * - Otherwise ask the policy for the next delay. 0 means "give up";
      *   propagate the most recent exception.
+     * - Then ask $mayRetry, when given. false means the operation cannot
+     *   run again (the caller's stream moved and cannot seek back);
+     *   propagate the most recent exception, as when the policy gives up.
      * - Before sleeping, if a session is established but ping() reports it
      *   dead, run a one-shot doConnect() to revive it. If that itself
      *   throws, propagate (the retry policy still bounds total attempts via
@@ -2534,9 +2564,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      *
      * @template T
      * @param \Closure(): T $operation
+     * @param (\Closure(): bool)|null $mayRetry asked before each retry the policy allows;
+     *        false rethrows the attempt's exception
      * @return T
      */
-    private function retry(string $opName, \Closure $operation): mixed
+    private function retry(string $opName, \Closure $operation, ?\Closure $mayRetry = null): mixed
     {
         $attempt = 0;
         while (true) {
@@ -2549,6 +2581,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 $attempt++;
                 $delayMs = $this->retryPolicy->nextDelayMs($attempt, $e);
                 if ($delayMs === 0) {
+                    throw $e;
+                }
+                if ($mayRetry !== null && ! $mayRetry()) {
                     throw $e;
                 }
 
