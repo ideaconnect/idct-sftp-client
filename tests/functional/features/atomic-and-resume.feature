@@ -13,6 +13,49 @@ Feature: Atomic uploads and resume semantics
     Then the remote file "/data/atomic.txt" contains "atomic upload"
     And no remote partial file is left behind in "/data"
 
+  # Both fixtures run OpenSSH's sftp-server, which refuses a plain SFTP
+  # rename onto an existing file. The client then moves the old file to
+  # a hidden .{basename}.backup-{hex} sibling, renames the partial into
+  # place and deletes the backup (#34). The listings include hidden
+  # entries, so they show that no partial or backup is left.
+
+  Scenario: An upload with the default settings replaces an existing file
+    Given I have a local file "first.txt" containing "first version"
+    And I have a local file "second.txt" containing "second version"
+    When I upload "first.txt" to "/data/doc.txt"
+    And I upload "second.txt" to "/data/doc.txt"
+    Then no error is reported
+    And the remote file "/data/doc.txt" contains "second version"
+    When I getFileList "/data" with dot entries
+    Then the file list contains exactly: ., .., doc.txt
+
+  Scenario: uploadStream with the default settings replaces an existing file
+    Given the remote file "/data/doc.txt" already contains "first version"
+    And I have an in-memory stream containing "second version"
+    When I uploadStream to "/data/doc.txt"
+    Then no error is reported
+    And the remote file "/data/doc.txt" contains "second version"
+    When I getFileList "/data" with dot entries
+    Then the file list contains exactly: ., .., doc.txt
+
+  Scenario: resumeUpload replaces an existing file
+    Given the remote file "/data/doc.txt" already contains "first version"
+    And I have a local file "second.txt" containing "second version"
+    When I resume upload of "second.txt" to "/data/doc.txt"
+    Then no error is reported
+    And the remote file "/data/doc.txt" contains "second version"
+    When I getFileList "/data" with dot entries
+    Then the file list contains exactly: ., .., doc.txt
+
+  Scenario: An upload onto a directory fails and leaves the directory where it is
+    Given the remote file "/data/doc.txt/keep.txt" already contains "keep"
+    And I have a local file "second.txt" containing "second version"
+    When I upload "second.txt" to "/data/doc.txt"
+    Then a transfer error is reported
+    And the remote file "/data/doc.txt/keep.txt" contains "keep"
+    When I getFileList "/data" with dot entries
+    Then the file list contains exactly: ., .., doc.txt
+
   Scenario: Resume an upload from a server-side partial
     Given I have a local file "long.bin" containing "AAAABBBBCCCCDDDD"
     And a remote partial "/data/.long.bin.resume" exists with contents "AAAA"
