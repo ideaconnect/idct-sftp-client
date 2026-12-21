@@ -132,13 +132,9 @@ final class CredentialsTest extends TestCase
 
     public function testDebugInfoRedactsSensitiveFields(): void
     {
-        $c = Credentials::withBoth('carol', 'super-secret', $this->pubKeyFile, $this->privKeyFile, 'pp');
-        $dump = print_r($c, true);
-        self::assertStringNotContainsString('super-secret', $dump);
-        self::assertStringNotContainsString('pp', $dump);
-        self::assertStringContainsString('***REDACTED***', $dump);
-        // non-sensitive fields remain visible
-        self::assertStringContainsString('carol', $dump);
+        $info = (new \ReflectionMethod(Credentials::class, '__debugInfo'))
+            ->invoke(Credentials::withBoth('carol', 'super-secret', $this->pubKeyFile, $this->privKeyFile, 'pp'));
+        self::assertSame(['mode' => 'Both', 'username' => 'carol', 'password' => '***REDACTED***', 'publicKey' => $this->pubKeyFile, 'privateKey' => $this->privKeyFile, 'passphrase' => '***REDACTED***'], $info);
     }
 
     public function testDebugInfoNullsStaySafeForPasswordlessModes(): void
