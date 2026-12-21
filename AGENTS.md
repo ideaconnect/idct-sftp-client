@@ -77,8 +77,11 @@ These bit during the 1.0 rewrite. Read before changing
    wrapper exists to throw. `@` belongs ONLY inside `Ssh2Functions`; the
    layers above it must surface typed exceptions, not raw warnings.
 4. **`atmoz/sftp` mounts volumes as root**, not as the configured user —
-   `/etc/sftp.d/chown.sh` (one-line script chowning `/home/tester/data`
-   to uid 1001) is required for any write-side test to pass. Lives at
+   `/etc/sftp.d/chown.sh` (chowns `/home/tester/data` to uid 1001) is
+   required for any write-side test to pass. The same script creates
+   the user's home directory inside the chroot, so the SFTP session
+   starts in `/home/tester` rather than `/` (relative remote paths
+   resolve against it). Lives at
    `tests/functional/fixtures/sftp.d/chown.sh`.
 
 ## Running things locally
