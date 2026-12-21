@@ -83,8 +83,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private ?string $loginDirectory = null;
 
     /**
-     * Prepended verbatim to every LOCAL path. `''` disables prefixing.
-     * Absolute paths (those starting with `/`) bypass the prefix.
+     * Prepended verbatim to the relative LOCAL destination of
+     * {@see download()}, {@see resumeDownload()}, {@see scpDownload()} and
+     * {@see downloadDirectory()} (see {@see prefixedLocal()}). Absolute
+     * paths (those starting with `/`) bypass the prefix, and an upload's
+     * local source never takes it. `''` disables prefixing.
      */
     private string $localPrefix = '';
 
@@ -410,6 +413,18 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         return $this->localPrefix;
     }
 
+    /**
+     * Resolve a local download destination against {@see $localPrefix}.
+     * An absolute path (one that starts with `/`) comes back as given; a
+     * relative one gets the prefix prepended verbatim, with no separator
+     * added (`/tmp/local-` and `x.bin` give `/tmp/local-x.bin`). Upload
+     * sources never go through here: they are used as given.
+     */
+    private function prefixedLocal(string $path): string
+    {
+        return str_starts_with($path, '/') ? $path : $this->localPrefix . $path;
+    }
+
     /** {@inheritDoc} */
     public function setRemotePrefix(string $prefix): self
     {
@@ -723,7 +738,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     ): true {
         $sftp = $this->requireSftp();
 
-        $savePath = $this->localPrefix . ($localFileName ?? pathinfo($remoteFilePath, PATHINFO_BASENAME));
+        $savePath = $this->prefixedLocal($localFileName ?? pathinfo($remoteFilePath, PATHINFO_BASENAME));
 
         $remoteUri = $this->remoteStreamUri($sftp, $remoteFilePath);
 
@@ -1286,7 +1301,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     ): true {
         $sftp = $this->requireSftp();
 
-        $savePath = $this->localPrefix . $localFileName;
+        $savePath = $this->prefixedLocal($localFileName);
         $remoteSize = $this->statSize($remoteFilePath);
         if ($remoteSize === null) {
             throw new TransferException('Remote file does not exist or no permissions to read: ' . $remoteFilePath);
@@ -1567,7 +1582,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             throw new TransferException('Remote file does not exist or no permissions to read: ' . $remoteFilePath);
         }
 
-        $savePath = $this->localPrefix . ($localFileName ?? pathinfo($remoteFilePath, PATHINFO_BASENAME));
+        $savePath = $this->prefixedLocal($localFileName ?? pathinfo($remoteFilePath, PATHINFO_BASENAME));
 
         $this->log('debug', 'SCP download start', [
             'remote' => $remoteFilePath,
@@ -2010,9 +2025,18 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         PathValidator::validateRemotePath($remoteDir);
         $remoteDir = rtrim($remoteDir, '/');
 
-        if (! is_dir($localDir) && ! @mkdir($localDir, 0o755, true) && ! is_dir($localDir)) {
+        // An empty $localDir would turn every local path into `/<name>`
+        // below, which bypasses the prefix and writes into `/`.
+        if ($localDir === '') {
+            throw new ConfigurationException('downloadDirectory(): local directory must not be empty');
+        }
+        // $localDir stays unprefixed for download(), which applies the
+        // local prefix itself; the local checks and mkdirs use the
+        // prefixed path.
+        $localRoot = $this->prefixedLocal($localDir);
+        if (! is_dir($localRoot) && ! @mkdir($localRoot, 0o755, true) && ! is_dir($localRoot)) {
             throw new ConfigurationException(
-                'downloadDirectory(): local directory could not be created: ' . $localDir,
+                'downloadDirectory(): local directory could not be created: ' . $localRoot,
             );
         }
         $localDir = rtrim($localDir, '/');
@@ -2248,7 +2272,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     ): void {
         foreach ($this->getFileList($remoteDir) as $name) {
             $remotePath = $remoteDir . '/' . $name;
+            // $localPath is handed to download() as is (it applies the
+            // local prefix); $localTarget is where the entry really lands.
             $localPath = $localDir . '/' . $name;
+            $localTarget = $this->prefixedLocal($localPath);
             $type = $this->entryType($remotePath);
 
             // Symlink / device / FIFO entries: skip by default; under
@@ -2271,9 +2298,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
             if ($type === EntryType::Directory) {
                 try {
-                    if (! is_dir($localPath) && ! @mkdir($localPath, 0o755, true) && ! is_dir($localPath)) {
+                    if (! is_dir($localTarget) && ! @mkdir($localTarget, 0o755, true) && ! is_dir($localTarget)) {
                         throw new RemoteFilesystemException(
-                            'downloadDirectory(): unable to create local directory ' . $localPath,
+                            'downloadDirectory(): unable to create local directory ' . $localTarget,
                         );
                     }
                     $this->downloadDirectoryRecurse(
@@ -2300,7 +2327,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
             // EntryType::File
             try {
-                if ($onConflict !== ConflictPolicy::Overwrite && is_file($localPath)) {
+                if ($onConflict !== ConflictPolicy::Overwrite && is_file($localTarget)) {
                     if ($onConflict === ConflictPolicy::Skip) {
                         $skipped[] = $remotePath;
 
@@ -2311,7 +2338,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     // problem, not the server's, hence ConfigurationException
                     // rather than RemoteFilesystemException.
                     throw new ConfigurationException(
-                        'downloadDirectory(): refusing to overwrite existing local file ' . $localPath
+                        'downloadDirectory(): refusing to overwrite existing local file ' . $localTarget
                         . ' (ConflictPolicy::Fail)',
                     );
                 }

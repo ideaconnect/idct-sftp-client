@@ -119,6 +119,31 @@
     lacked `sftpRealpath()` and the new method, so PHP refused the
     class.
 
+* The local prefix (`setLocalPrefix()`) follows one rule (#38): it
+  applies to the local destination of `download()`, `resumeDownload()`,
+  `scpDownload()` and `downloadDirectory()`, never to an upload's local
+  source, and an absolute local path (one that starts with `/`)
+  bypasses it. A relative path still gets the prefix prepended
+  verbatim, with no separator added.
+  - Who sees a change: callers who set a local prefix and pass a local
+    name starting with `/` to `download()`, `resumeDownload()` or
+    `scpDownload()`. That name used to be appended to the prefix, which
+    failed, or wrote under the prefix when the doubled directory
+    existed. Now it is used as given.
+  - `downloadDirectory()` with a local prefix created its directories
+    without the prefix while the files went under it, so every file
+    failed (with an absolute `$localDir` too, as a doubled path), and
+    its `ConflictPolicy::Skip` and `Fail` looked for an existing file
+    without the prefix, so `Skip` overwrote files under it. Its
+    directories, files and conflict check now all use
+    `<prefix><localDir>`, or `$localDir` itself when it is absolute. An
+    empty `$localDir` is still refused with `ConfigurationException`,
+    with a new message.
+  - Uploads: no change. `upload()`, `resumeUpload()`, `scpUpload()` and
+    `uploadDirectory()` read their local path as given, as they always
+    did; the docblocks and the README now say so instead of promising
+    the prefix there.
+
 ### Testing & CI
 
 * Functional suite: `connect.feature` pins the fixture's real host key,
