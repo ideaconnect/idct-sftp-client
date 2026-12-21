@@ -177,6 +177,13 @@
   request used to fail the leg before any scenario ran: 3 of the 10
   nightlies up to 2026-12-20 went red that way on unchanged code.
 
+* `CredentialsTest::testDebugInfoRedactsSensitiveFields` now compares
+  the whole `__debugInfo()` array instead of searching the `print_r()`
+  dump for the passphrase `pp`. The dump also prints the two key file
+  paths, and `tempnam()` (or the temp directory's own path) can contain
+  `pp` by chance, which failed the test on a correct `Credentials`
+  object (#39).
+
 ### Documentation
 
 * `CONTRIBUTING.md`'s changelog rule names a heading for each kind of
