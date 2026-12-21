@@ -271,6 +271,12 @@
   `ConnectionException` is always retried regardless of its message,
   so the example shows a retry again: one `retry decision` line
   between the connect section and `connect completed.` (#42).
+* `UnknownHostPolicy::TrustOnFirstUse`'s docblock and the step of the
+  first `known-hosts.feature` scenario named the keytype of the
+  trust-on-first-use entry `sha256-fpr`. The library writes `sha1-fpr`
+  with the lowercase hex SHA-1 fingerprint, as `README.md` and
+  `SECURITY.md` already said, and the step already checked for such a
+  line; both now say `sha1-fpr` (#51).
 
 ## 1.0.2 — 2026-10-23
 

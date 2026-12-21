@@ -964,7 +964,7 @@ final class SftpContext implements Context
         }
     }
 
-    #[Then('/^the known_hosts file now lists 127\.0\.0\.1 with a sha256-fpr entry$/')]
+    #[Then('/^the known_hosts file now lists 127\.0\.0\.1 with a sha1-fpr entry$/')]
     public function knownHostsFileListsTofuEntry(): void
     {
         Assert::assertNotNull($this->knownHostsPath);

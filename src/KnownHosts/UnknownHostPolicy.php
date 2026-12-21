@@ -29,12 +29,12 @@ enum UnknownHostPolicy
      * out-of-band fingerprint verification when the network path can be
      * intercepted.
      *
-     * The appended entry uses a non-OpenSSH keytype (`sha256-fpr`) and
-     * stores the hex fingerprint rather than the raw key blob, because
-     * ext-ssh2 doesn't surface the raw host key — only its fingerprint.
-     * OpenSSH itself ignores unknown keytypes when reading the file, so
-     * coexistence with `ssh(1)` is safe; the entry is only readable by
-     * subsequent runs of this library.
+     * The appended entry uses a non-OpenSSH keytype (`sha1-fpr`) and
+     * stores the lowercase hex SHA-1 fingerprint rather than the raw key
+     * blob, because ext-ssh2 doesn't surface the raw host key — only its
+     * fingerprint. OpenSSH itself ignores unknown keytypes when reading
+     * the file, so coexistence with `ssh(1)` is safe; the entry is only
+     * readable by subsequent runs of this library.
      */
     case TrustOnFirstUse;
 }
