@@ -84,6 +84,14 @@ interface Ssh2FunctionsInterface
     /** @param resource $sftp */
     public function sftpRename(mixed $sftp, string $from, string $to): bool;
 
+    /**
+     * Ask the server for the canonical absolute form of `$path`
+     * (SFTP REALPATH). `'.'` yields the session's login directory.
+     *
+     * @param resource $sftp
+     */
+    public function sftpRealpath(mixed $sftp, string $path): string|false;
+
     /** @param resource $session */
     public function scpRecv(mixed $session, string $remotePath, string $localPath): bool;
 

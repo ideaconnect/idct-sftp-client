@@ -74,6 +74,15 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private mixed $sftp = null;
 
     /**
+     * Login directory of the current SFTP session (where the server
+     * started it), against which relative remote paths are resolved.
+     * Asked for on the first relative stream path of a session (see
+     * {@see remoteStreamUri()}) and cleared when {@see doConnect()}
+     * opens a new session.
+     */
+    private ?string $loginDirectory = null;
+
+    /**
      * Prepended verbatim to every LOCAL path. `''` disables prefixing.
      * Absolute paths (those starting with `/`) bypass the prefix.
      */
@@ -541,6 +550,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         $this->sshSession = $session;
         $this->sftp = $sftp;
+        $this->loginDirectory = null;
         $this->log('info', 'SSH connect ok');
 
         return true;
@@ -613,7 +623,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         $savePath = $this->localPrefix . ($localFileName ?? pathinfo($remoteFilePath, PATHINFO_BASENAME));
 
-        $remoteUri = $this->ssh2->sftpStreamUri($sftp, $remoteFilePath);
+        $remoteUri = $this->remoteStreamUri($sftp, $remoteFilePath);
 
         $remoteSize = $this->statSize($remoteFilePath);
         if ($remoteSize === null) {
@@ -726,7 +736,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $writePath = $useAtomic
             ? StreamCopier::partialPath($finalPath, 'partial-' . bin2hex(random_bytes(4)))
             : $finalPath;
-        $remoteUri = $this->ssh2->sftpStreamUri($sftp, $writePath);
+        $remoteUri = $this->remoteStreamUri($sftp, $writePath);
 
         $localSize = filesize($localFilePath);
         $this->log('debug', 'SFTP upload start', [
@@ -853,7 +863,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $writePath = $useAtomic
             ? StreamCopier::partialPath($finalPath, 'partial-' . bin2hex(random_bytes(4)))
             : $finalPath;
-        $remoteUri = $this->ssh2->sftpStreamUri($sftp, $writePath);
+        $remoteUri = $this->remoteStreamUri($sftp, $writePath);
 
         $this->log('debug', 'SFTP upload-stream start', [
             'remote' => $finalPath,
@@ -953,7 +963,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             throw new TransferException('Remote file does not exist or no permissions to read: ' . $remoteFilePath);
         }
 
-        $remoteUri = $this->ssh2->sftpStreamUri($sftp, $remoteFilePath);
+        $remoteUri = $this->remoteStreamUri($sftp, $remoteFilePath);
         $this->log('debug', 'SFTP download-stream start', [
             'remote' => $remoteFilePath,
             'size' => $remoteSize,
@@ -1034,7 +1044,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         // Deterministic partial name — caller can call resumeUpload() again with
         // the same args and the auto-offset path will find what's there.
         $partialPath = StreamCopier::partialPath($finalPath, 'resume');
-        $partialUri = $this->ssh2->sftpStreamUri($sftp, $partialPath);
+        $partialUri = $this->remoteStreamUri($sftp, $partialPath);
 
         // Auto-detect: if the caller didn't tell us where to resume from, look
         // at the existing partial. Missing → start at 0 (this becomes a fresh
@@ -1233,7 +1243,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $progress?->started('resumeDownload', $remoteSize);
 
         try {
-            $remoteUri = $this->ssh2->sftpStreamUri($sftp, $remoteFilePath);
+            $remoteUri = $this->remoteStreamUri($sftp, $remoteFilePath);
             $remoteStream = @fopen($remoteUri, 'rb');
             if ($remoteStream === false) {
                 throw new TransferException('Unable to open remote file: ' . $remoteFilePath);
@@ -1502,7 +1512,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         PathValidator::validateRemotePath($remotePath);
 
         $sftp = $this->requireSftp();
-        $uri = $this->ssh2->sftpStreamUri($sftp, $remotePath);
+        $uri = $this->remoteStreamUri($sftp, $remotePath);
 
         if (@stat($uri) === false) {
             throw new RemoteFilesystemException('Remote directory does not exist or no permissions to read: ' . $remotePath);
@@ -2169,7 +2179,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private function entryType(string $remotePath): EntryType
     {
         $sftp = $this->requireSftp();
-        $uri = $this->ssh2->sftpStreamUri($sftp, $remotePath);
+        $uri = $this->remoteStreamUri($sftp, $remotePath);
         clearstatcache(true, $uri);
         $stat = @lstat($uri);
         if ($stat === false) {
@@ -2200,7 +2210,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         PathValidator::validateRemotePath($path);
 
         $sftp = $this->requireSftp();
-        $uri = $this->ssh2->sftpStreamUri($sftp, $path);
+
+        try {
+            $uri = $this->remoteStreamUri($sftp, $path);
+        } catch (ConnectionException) {
+            // The login directory could not be resolved for a relative
+            // path; this method reports that as "not there", never raises.
+            return false;
+        }
         clearstatcache(true, $uri);
 
         return @file_exists($uri);
@@ -2245,6 +2262,40 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         }
 
         return $this->sftp;
+    }
+
+    /**
+     * Stream-wrapper URI for a remote path. The `ssh2.sftp://` wrapper
+     * always sends an absolute path, while the direct SFTP calls (stat,
+     * rename, unlink, mkdir, rmdir) let the server resolve a relative one
+     * against the login directory. A relative `$path` is therefore joined
+     * to the login directory first, so both kinds of call reach the same
+     * file. An absolute `$path` is used as given.
+     *
+     * @param resource $sftp
+     * @throws ConnectionException the server did not report an absolute login directory
+     */
+    private function remoteStreamUri(mixed $sftp, string $path): string
+    {
+        if (str_starts_with($path, '/')) {
+            return $this->ssh2->sftpStreamUri($sftp, $path);
+        }
+
+        $loginDirectory = $this->loginDirectory;
+        if ($loginDirectory === null) {
+            $resolved = $this->ssh2->sftpRealpath($sftp, '.');
+            if ($resolved === false || ! str_starts_with($resolved, '/')) {
+                $this->log('error', 'SFTP login directory could not be resolved', ['remote' => $path]);
+
+                throw new ConnectionException(
+                    'Could not resolve the SFTP login directory for the relative remote path: ' . $path,
+                );
+            }
+            $this->loginDirectory = $loginDirectory = $resolved;
+            $this->log('debug', 'SFTP login directory resolved', ['login_directory' => $resolved]);
+        }
+
+        return $this->ssh2->sftpStreamUri($sftp, rtrim($loginDirectory, '/') . '/' . $path);
     }
 
     /**
