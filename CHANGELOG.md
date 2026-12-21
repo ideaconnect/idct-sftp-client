@@ -41,12 +41,15 @@
   - Who sees a change: callers of `uploadDirectory()` with
     `setRemotePrefix()` set and a relative `$remoteDir` see their
     directories, conflict check and files land together. An absolute
-    `$remoteDir` sees no change. With no prefix set, a local
-    subdirectory whose name the path rules reject (a CR, an LF, another
-    control character, ...) is now one failure for that directory under
-    `bestEffort` (or the same `InvalidPathException`, raised before its
-    `sftpMkdir()`) instead of being created on the server under its raw
-    name and failing each file inside it.
+    `$remoteDir` still bypasses the prefix.
+  - Every caller, with or without a prefix and whatever `$remoteDir`
+    is: a local subdirectory whose name the path rules reject (a CR, an
+    LF, another control character, ...) is no longer created on the
+    server under that name. With `bestEffort` it is one failure for that
+    directory, where each file inside it used to fail on its own.
+    Without `bestEffort` the call throws `InvalidPathException` before
+    its `sftpMkdir()`; for such a directory with no file anywhere under
+    it, the call used to create it and return normally.
   - `setRemotePrefix()`'s docblock and the README now name the six
     methods (plus `uploadDirectory()`) the prefix reaches; it never
     applied to the other twelve.

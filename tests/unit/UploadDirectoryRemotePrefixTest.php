@@ -281,6 +281,26 @@ final class UploadDirectoryRemotePrefixTest extends TestCase
         }
     }
 
+    public function testDefaultPoliciesThrowForARejectedEmptySubdirectoryNameWithoutCreatingIt(): void
+    {
+        $local = $this->localTree();
+        mkdir($local . "/bad\x01empty", 0o755, true);
+        $client = $this->connectedClient();
+
+        try {
+            $client->uploadDirectory($local, 'tree');
+            self::fail('expected InvalidPathException');
+        } catch (InvalidPathException) {
+            // expected — a name the path rules reject throws before
+            // its sftpMkdir(), even for an otherwise-empty directory
+            // that used to be created and leave nothing to fail.
+        }
+
+        foreach ($this->mkdirPaths as $p) {
+            self::assertStringNotContainsString("bad\x01", $p);
+        }
+    }
+
     // ─── uploadStream() and resumeUpload() also apply the prefix ──────
 
     public function testUploadStreamWritesUnderThePrefix(): void
