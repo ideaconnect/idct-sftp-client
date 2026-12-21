@@ -208,6 +208,12 @@
 
 ### Testing & CI
 
+* Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`
+  passes to `ssh2_fingerprint()` (`1`, SHA-1 | HEX) instead of stubbing
+  `fingerprint()` for any arguments, and a new test checks `tofuAppended`
+  on `HostKeyVerifier::verify()`'s return value directly, true on a fresh
+  TOFU append and false on the next call for the same host (#44).
+
 * Functional suite: `connect.feature` pins the fixture's real host key,
   read with `ssh-keyscan`, under `SecurityProfile::Modern`: its SHA-1 in
   upper case with colons connects, and its SHA-256 with the defaults
