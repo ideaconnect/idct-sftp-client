@@ -12,6 +12,7 @@ use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
 use IDCT\Networking\Ssh\Tests\Support\FlakyRemoteStreamWrapper;
 use IDCT\Networking\Ssh\Tests\Support\RecordingProgressListener;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
@@ -68,6 +69,12 @@ final class StreamRetryTest extends TestCase
     /** @var list<resource> streams the test opened, closed in tearDown() */
     private array $streams = [];
 
+    /** @var list<resource> processes behind the test's pipes, closed in tearDown() */
+    private array $processes = [];
+
+    /** @var list<string> local files the test made, removed in tearDown() */
+    private array $files = [];
+
     protected function setUp(): void
     {
         $this->fixture = new SftpFixture();
@@ -103,6 +110,16 @@ final class StreamRetryTest extends TestCase
         foreach ($this->streams as $stream) {
             if (\is_resource($stream)) {
                 fclose($stream);
+            }
+        }
+        foreach ($this->processes as $process) {
+            if (\is_resource($process)) {
+                proc_close($process);
+            }
+        }
+        foreach ($this->files as $file) {
+            if (is_file($file)) {
+                unlink($file);
             }
         }
         FlakyRemoteStreamWrapper::unregister();
@@ -258,6 +275,64 @@ final class StreamRetryTest extends TestCase
         self::assertSame(1, $this->attempts($progress));
     }
 
+    public function testARefusedRetryLogsNoRetryWarning(): void
+    {
+        $source = $this->unseekableSource('socket');
+        FlakyRemoteStreamWrapper::$failWriteAt = 2;
+        $logger = new CapturingLogger();
+        $client = $this->client();
+        $client->setLogger($logger);
+
+        try {
+            $client->uploadStream($source, self::DESTINATION);
+            self::fail('expected a TransferException');
+        } catch (TransferException $e) {
+            self::assertStringStartsWith(self::UPLOAD_COPY_FAILURE, $e->getMessage());
+        }
+
+        self::assertFalse($logger->hasMessageContaining('failed, retrying'));
+    }
+
+    public function testRetriesASourceWithoutAPositionWhoseRemoteFileWouldNotOpen(): void
+    {
+        $source = $this->pipeSource(self::CONTENT);
+        FlakyRemoteStreamWrapper::$failOpenAt = 1;
+        $progress = new RecordingProgressListener();
+
+        $this->client()->uploadStream($source, self::DESTINATION, progress: $progress);
+
+        self::assertSame(self::CONTENT, $this->fixture->readRemote(self::DESTINATION));
+        self::assertSame(2, $this->attempts($progress));
+    }
+
+    public function testDoesNotRetryASourceWithoutAPositionTheFailedAttemptRead(): void
+    {
+        $source = $this->pipeSource(self::CONTENT);
+        FlakyRemoteStreamWrapper::$failWriteAt = 2;
+        $progress = new RecordingProgressListener();
+
+        $e = $this->uploadExpectingFailure($source, $progress);
+
+        self::assertStringStartsWith(self::UPLOAD_COPY_FAILURE, $e->getMessage());
+        self::assertNull($e->getPrevious());
+        self::assertSame(1, $this->attempts($progress));
+        self::assertFalse($this->fixture->remoteExists(self::DESTINATION));
+    }
+
+    public function testRetriesASourceOpenedInAppendModeFromItsStart(): void
+    {
+        $source = fopen($this->localFile(self::CONTENT), 'a+b');
+        self::assertNotFalse($source);
+        $this->streams[] = $source;
+        FlakyRemoteStreamWrapper::$failWriteAt = 2;
+        $progress = new RecordingProgressListener();
+
+        $this->client()->uploadStream($source, self::DESTINATION, progress: $progress);
+
+        self::assertSame(self::CONTENT, $this->fixture->readRemote(self::DESTINATION));
+        self::assertSame(2, $this->attempts($progress));
+    }
+
     // ─── downloadStream() ─────────────────────────────────────────────
 
     public function testRetriesADownloadIntoASeekableSinkFromItsStart(): void
@@ -320,6 +395,108 @@ final class StreamRetryTest extends TestCase
         self::assertSame(12, $bytes);
         self::assertSame(2, $this->attempts($progress));
         self::assertSame(self::CONTENT, $this->drain($sink, $peer));
+    }
+
+    public function testRetriesADownloadIntoASinkWithoutAPositionWhoseRemoteFileWouldNotOpen(): void
+    {
+        $this->fixture->writeRemote(self::REMOTE_SOURCE, self::CONTENT);
+        [$sink, $received] = $this->pipeSink();
+        FlakyRemoteStreamWrapper::$failOpenAt = 1;
+        $progress = new RecordingProgressListener();
+
+        $bytes = $this->client()->downloadStream(self::REMOTE_SOURCE, $sink, $progress);
+
+        self::assertSame(12, $bytes);
+        self::assertSame(2, $this->attempts($progress));
+        self::assertSame(self::CONTENT, $received());
+    }
+
+    public function testDoesNotRetryADownloadIntoASinkWithoutAPositionTheFailedAttemptWroteTo(): void
+    {
+        $this->fixture->writeRemote(self::REMOTE_SOURCE, self::CONTENT);
+        [$sink, $received] = $this->pipeSink();
+        FlakyRemoteStreamWrapper::$failReadAt = 2;
+        $progress = new RecordingProgressListener();
+
+        try {
+            $this->client()->downloadStream(self::REMOTE_SOURCE, $sink, $progress);
+            self::fail('expected a TransferException');
+        } catch (TransferException $e) {
+            self::assertStringStartsWith(self::DOWNLOAD_COPY_FAILURE, $e->getMessage());
+            self::assertNull($e->getPrevious());
+        }
+
+        self::assertSame(1, $this->attempts($progress));
+        self::assertSame('AAAA', $received());
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function appendModes(): iterable
+    {
+        yield 'ab' => ['ab'];
+        yield 'a+b' => ['a+b'];
+    }
+
+    #[DataProvider('appendModes')]
+    public function testDoesNotRetryADownloadIntoAnAppendModeSinkTheFailedAttemptWroteTo(string $mode): void
+    {
+        $this->fixture->writeRemote(self::REMOTE_SOURCE, self::CONTENT);
+        $path = $this->localFile('HEAD');
+        $sink = fopen($path, $mode);
+        self::assertNotFalse($sink);
+        $this->streams[] = $sink;
+        FlakyRemoteStreamWrapper::$failReadAt = 2;
+        $progress = new RecordingProgressListener();
+
+        try {
+            $this->client()->downloadStream(self::REMOTE_SOURCE, $sink, $progress);
+            self::fail('expected a TransferException');
+        } catch (TransferException $e) {
+            self::assertStringStartsWith(self::DOWNLOAD_COPY_FAILURE, $e->getMessage());
+            self::assertNull($e->getPrevious());
+        }
+
+        fclose($sink);
+        self::assertSame('HEADAAAA', file_get_contents($path));
+        self::assertSame(1, $this->attempts($progress));
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function appendModesAndFailuresBeforeAWrite(): iterable
+    {
+        foreach (['ab', 'a+b'] as $mode) {
+            yield $mode . ', the remote open fails once' => [$mode, 'open'];
+            yield $mode . ', the first read fails' => [$mode, 'read'];
+        }
+    }
+
+    #[DataProvider('appendModesAndFailuresBeforeAWrite')]
+    public function testRetriesADownloadIntoAnAppendModeSinkTheFailedAttemptDidNotWriteTo(
+        string $mode,
+        string $failure,
+    ): void {
+        $this->fixture->writeRemote(self::REMOTE_SOURCE, self::CONTENT);
+        $path = $this->localFile('HEAD');
+        $sink = fopen($path, $mode);
+        self::assertNotFalse($sink);
+        $this->streams[] = $sink;
+        if ($failure === 'open') {
+            FlakyRemoteStreamWrapper::$failOpenAt = 1;
+        } else {
+            FlakyRemoteStreamWrapper::$failReadAt = 1;
+        }
+        $progress = new RecordingProgressListener();
+
+        $bytes = $this->client()->downloadStream(self::REMOTE_SOURCE, $sink, $progress);
+
+        fclose($sink);
+        self::assertSame(12, $bytes);
+        self::assertSame('HEAD' . self::CONTENT, file_get_contents($path));
+        self::assertSame(2, $this->attempts($progress));
     }
 
     // ─── helpers ──────────────────────────────────────────────────────
@@ -407,6 +584,66 @@ final class StreamRetryTest extends TestCase
         $this->streams[] = $b;
 
         return [$a, $b];
+    }
+
+    /**
+     * The read end of a pipe from `cat`, which writes $content into it.
+     * PHP gives a pipe no position: `ftell()` is false on it (as on
+     * `STDIN` behind a shell pipe, or a FIFO).
+     *
+     * @return resource
+     */
+    private function pipeSource(string $content): mixed
+    {
+        $file = $this->localFile($content);
+        $process = proc_open(['cat', $file], [1 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($process);
+        $this->processes[] = $process;
+        $source = $pipes[1];
+        $this->streams[] = $source;
+        self::assertFalse(ftell($source));
+
+        return $source;
+    }
+
+    /**
+     * The write end of a pipe into `cat`, which copies it into a file,
+     * and a function that closes the pipe and returns what `cat` got.
+     * `ftell()` is false on the pipe, as on {@see pipeSource()}.
+     *
+     * @return array{resource, \Closure(): string}
+     */
+    private function pipeSink(): array
+    {
+        $file = $this->localFile('');
+        $process = proc_open(['cat'], [0 => ['pipe', 'r'], 1 => ['file', $file, 'w']], $pipes);
+        self::assertIsResource($process);
+        $this->processes[] = $process;
+        $sink = $pipes[0];
+        $this->streams[] = $sink;
+        self::assertFalse(ftell($sink));
+
+        $received = static function () use ($sink, $process, $file): string {
+            fclose($sink);
+            proc_close($process);
+            $contents = file_get_contents($file);
+            self::assertNotFalse($contents);
+
+            return $contents;
+        };
+
+        return [$sink, $received];
+    }
+
+    /** @return string the path of a new local file holding $content */
+    private function localFile(string $content): string
+    {
+        $path = tempnam(sys_get_temp_dir(), 'idct-stream-retry-');
+        self::assertNotFalse($path);
+        $this->files[] = $path;
+        file_put_contents($path, $content);
+
+        return $path;
     }
 
     /**

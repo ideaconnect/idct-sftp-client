@@ -953,10 +953,15 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             ));
         }
         $start = ftell($stream);
+        $copyBegan = false;
         $this->retry(
             'uploadStream',
-            fn(): true => $this->doUploadStream($stream, $remoteFilePath, $expectedSize, $progress),
-            fn(): bool => self::rewindForRetry($stream, $start),
+            function () use ($stream, $remoteFilePath, $expectedSize, $progress, &$copyBegan): true {
+                return $this->doUploadStream($stream, $remoteFilePath, $expectedSize, $progress, $copyBegan);
+            },
+            function () use ($stream, $start, &$copyBegan): bool {
+                return self::rewindForRetry($stream, $start, $copyBegan, false);
+            },
         );
 
         return $this;
@@ -965,12 +970,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /**
      * @param resource $stream
      * @param int<0, max>|null $expectedSize
+     * @param bool $copyBegan set to true once the copy from `$stream` starts
      */
     private function doUploadStream(
         mixed $stream,
         string $remoteFilePath,
         ?int $expectedSize,
         ?ProgressListenerInterface $progress,
+        bool &$copyBegan,
     ): true {
         $sftp = $this->requireSftp();
 
@@ -999,6 +1006,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
 
             try {
+                $copyBegan = true;
                 $copied = StreamCopier::copy(
                     $stream,
                     $remoteStream,
@@ -1056,11 +1064,19 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         }
 
         $start = ftell($stream);
+        $copyBegan = false;
+        // Every write to a stream opened in append mode goes to its end,
+        // wherever it was sought to: such a sink cannot go back.
+        $appends = str_contains(stream_get_meta_data($stream)['mode'], 'a');
 
         return $this->retry(
             'downloadStream',
-            fn(): int => $this->doDownloadStream($remoteFilePath, $stream, $progress),
-            fn(): bool => self::rewindForRetry($stream, $start),
+            function () use ($remoteFilePath, $stream, $progress, &$copyBegan): int {
+                return $this->doDownloadStream($remoteFilePath, $stream, $progress, $copyBegan);
+            },
+            function () use ($stream, $start, &$copyBegan, $appends): bool {
+                return self::rewindForRetry($stream, $start, $copyBegan, $appends);
+            },
         );
     }
 
@@ -1070,30 +1086,48 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * retry reads (or writes) it from there again. The stream is the one
      * part of the transfer an attempt cannot open again.
      *
-     * A stream still at `$start` (the failed attempt read or wrote no
-     * byte) is not sought, so a stream that cannot seek is still retried
+     * A stream the copy never reached (the remote file would not open),
+     * or one still at `$start` (the failed attempt read or wrote no
+     * byte), is not sought, so a stream that cannot seek is still retried
      * then: even a seek to its current position fails on such a stream.
+     * PHP gives a pipe no position (`ftell()` is false), so a pipe the
+     * copy reached is never retried.
      *
      * @param resource $stream
-     * @return bool false when the retry must not run: the start position
-     *              is unknown, or the stream moved and cannot seek back
+     * @param bool $copyBegan whether an attempt's copy reached `$stream`
+     * @param bool $appends `$stream` is a sink opened in append mode,
+     *                      which writes at its end after any seek
+     * @return bool false when the retry must not run: the stream moved
+     *              (or its position is unknown) and cannot seek back
      */
-    private static function rewindForRetry(mixed $stream, int|false $start): bool
+    private static function rewindForRetry(mixed $stream, int|false $start, bool $copyBegan, bool $appends): bool
     {
+        if (! $copyBegan) {
+            return true;
+        }
+        if ($start === false) {
+            return false;
+        }
+        if (ftell($stream) === $start) {
+            return true;
+        }
+
         // `@`: fseek() on a stream that cannot seek (an HTTP or S3 body, a
-        // socket, a pipe) raises "Stream does not support seeking". Its -1
-        // is the signal: the caller then gets the attempt's own exception.
-        return $start !== false && (ftell($stream) === $start || @fseek($stream, $start) === 0);
+        // socket) raises "Stream does not support seeking". Its -1 is the
+        // signal: the caller then gets the attempt's own exception.
+        return ! $appends && @fseek($stream, $start) === 0;
     }
 
     /**
      * @param resource $stream
+     * @param bool $copyBegan set to true once the copy into `$stream` starts
      * @return int<0, max>
      */
     private function doDownloadStream(
         string $remoteFilePath,
         mixed $stream,
         ?ProgressListenerInterface $progress,
+        bool &$copyBegan,
     ): int {
         $sftp = $this->requireSftp();
 
@@ -1119,6 +1153,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
 
             try {
+                $copyBegan = true;
                 $copied = StreamCopier::copy(
                     $remoteStream,
                     $stream,
