@@ -377,6 +377,13 @@ interface SftpClientInterface
      * the remote path. Honors the atomic-uploads flag the same way as
      * {@see upload()}.
      *
+     * A retry starts again where `$stream` was when the call began: the
+     * client seeks it back to that position. A stream that cannot seek
+     * back (an HTTP or S3 body, a pipe, a socket) is not retried once the
+     * failed attempt read a byte from it; the caller gets that attempt's
+     * exception, as with {@see \IDCT\Networking\Ssh\Retry\NoRetryPolicy}.
+     * A failure before the first byte was read is retried as before.
+     *
      * @param resource $stream
      * @throws TransferException stream copy / open / rename failed
      * @throws ConfigurationException $stream is not a resource, expectedSize mismatch
@@ -391,6 +398,14 @@ interface SftpClientInterface
     /**
      * Stream-sink download. Writes the remote file's contents to any open
      * PHP resource. Returns the number of bytes written.
+     *
+     * A retry starts again where `$stream` was when the call began: the
+     * client seeks it back to that position, so the sink holds the file
+     * once. A stream that cannot seek back (a pipe, a socket) is not
+     * retried once the failed attempt wrote a byte to it; the caller gets
+     * that attempt's exception, as with
+     * {@see \IDCT\Networking\Ssh\Retry\NoRetryPolicy}. A failure before the
+     * first byte was written is retried as before.
      *
      * @param resource $stream
      * @return int<0, max>

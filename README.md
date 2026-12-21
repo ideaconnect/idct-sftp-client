@@ -400,6 +400,16 @@ success). Both methods accept an optional `ProgressListenerInterface`
 ([§ Progress tracking](#progress-tracking)) and respect the configured
 chunk size (`setChunkSize(int $bytes)`).
 
+A retry ([§ Retry policy](#retry-policy)) starts again where the stream
+was when the call began: the client seeks it back to that position, so
+an upload sends the whole source and a download writes the file into
+the sink once. A stream that cannot seek back (an HTTP or S3 body, a
+pipe, a socket) is not retried once the failed attempt read a byte from
+it (`uploadStream`) or wrote one to it (`downloadStream`): the call
+throws that attempt's exception, as with `NoRetryPolicy`. A failure
+before the first byte moved, such as a remote file that would not open,
+is still retried.
+
 The plan's S3-from-AWS-SDK shape is the same as the HTTP `fopen` above
 once you've called `\Aws\S3\S3Client::getObject(...)->get('Body')->detach()`
 to get the underlying stream resource — no library-side AWS dependency
@@ -410,7 +420,8 @@ needed.
 > (round-trips a payload served by the S3Mock fixture),
 > [`streaming-progress.feature`](tests/functional/features/streaming-progress.feature)
 > (uploadStream from `php://memory`, downloadStream into an in-memory sink).
-> **Unit tests:** [`StreamingAndProgressTest`](tests/unit/StreamingAndProgressTest.php).
+> **Unit tests:** [`StreamingAndProgressTest`](tests/unit/StreamingAndProgressTest.php),
+> [`StreamRetryTest`](tests/unit/StreamRetryTest.php).
 > **Runnable:** [`examples/07-stream-from-s3.php`](examples/07-stream-from-s3.php).
 
 ## Progress tracking
@@ -546,6 +557,11 @@ The retry helper:
 4. On each retry, if the SSH session is detected dead via `ping()`, it
    runs a one-shot `doConnect()` to revive it. The stored connect args
    are reused so transparent re-establishment is automatic.
+5. Seeks the caller's stream of `uploadStream()` / `downloadStream()`
+   back to where it was when the call began before each retry, and
+   does not retry a stream that cannot seek back once the failed
+   attempt moved it: the attempt's exception is propagated
+   ([§ Streaming uploads / downloads](#streaming-uploads--downloads-incl-s3-sources)).
 
 `SftpClient::ping(): bool` is also exposed as a cheap keepalive (it
 stats `/` over SFTP and never throws).
@@ -573,7 +589,8 @@ final class MyPolicy implements RetryPolicyInterface
 > [`readme.feature → ping() returns false after close()`](tests/functional/features/readme.feature).
 > **Unit tests:** [`RetryWiringTest`](tests/unit/RetryWiringTest.php),
 > [`ExponentialBackoffRetryPolicyTest`](tests/unit/ExponentialBackoffRetryPolicyTest.php),
-> [`NoRetryPolicyTest`](tests/unit/NoRetryPolicyTest.php).
+> [`NoRetryPolicyTest`](tests/unit/NoRetryPolicyTest.php),
+> [`StreamRetryTest`](tests/unit/StreamRetryTest.php).
 > **Runnable:** [`examples/04-retry-policy.php`](examples/04-retry-policy.php).
 
 ## Checksum verification
