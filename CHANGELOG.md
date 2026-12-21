@@ -102,6 +102,11 @@
     on both sides like hex.
   - The mismatch message and its log context hold lowercase hex only
     (`bin2hex()` of a raw digest).
+  - A pin matches only the key type the session negotiates. Without a
+    `securityProfile`, libssh2 may pick a server's ECDSA or RSA key
+    over its ed25519 one, so the README's pinning examples, which hash
+    the ed25519 key, pass `SecurityProfile::Modern` (ed25519 host keys
+    only).
   - The enum values do not change (`Md5 = 0`, `Sha1 = 1`,
     `Sha256 = 2`; `Hex = 0`, `Raw = 2`): they are this library's
     identifiers, not ext-ssh2 flags. Code that passes `->value` to

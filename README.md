@@ -85,6 +85,7 @@ composer require idct/sftp-client:^1.0
 
 ```php
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Security\SecurityProfile;
 use IDCT\Networking\Ssh\SftpClient;
 
 $client = new SftpClient();
@@ -93,9 +94,11 @@ $client->connect(
     host: 'sftp.example.com',
     port: 22,
     timeoutSeconds: 5,
-    // The SHA-256 of the server's host key, 64 hex digits (needs ext-ssh2 >= 1.6.1;
+    // The SHA-256 of the server's ed25519 host key, 64 hex digits (needs ext-ssh2 >= 1.6.1;
     // see "Host-key fingerprint verification" for SHA-1 and how to get the digest).
     expectedFingerprint: 'a487788923aec6567d71195c0560044c5a354f89af6e1d4ef803645e8301cf16',
+    // Modern accepts only ed25519 host keys, so the session gets the key the pin is for.
+    securityProfile: SecurityProfile::Modern,
 );
 
 $client->upload('/local/path/file.bin', '/remote/incoming/file.bin');
@@ -182,6 +185,7 @@ $client->setAuthFailureRateLimiter(new AuthFailureRateLimiter(
 ```php
 use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
 use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
+use IDCT\Networking\Ssh\Security\SecurityProfile;
 
 $client->connect(
     'sftp.example.com',
@@ -190,6 +194,7 @@ $client->connect(
     expectedFingerprint: 'a487788923aec6567d71195c0560044c5a354f89af6e1d4ef803645e8301cf16',
     fingerprintAlgorithm: FingerprintAlgorithm::Sha256,   // default
     fingerprintEncoding:  FingerprintEncoding::Hex,       // default
+    securityProfile:      SecurityProfile::Modern,        // ed25519 host keys only
 );
 
 // With ext-ssh2 older than 1.6.1, pin the SHA-1 instead:
@@ -198,6 +203,7 @@ $client->connect(
     22,
     expectedFingerprint: '6F:CE:65:A2:47:22:3C:67:AF:7F:69:55:3D:BF:B7:28:DC:23:84:FC',
     fingerprintAlgorithm: FingerprintAlgorithm::Sha1,
+    securityProfile: SecurityProfile::Modern,
 );
 ```
 
@@ -221,14 +227,18 @@ One way to get the hex digest of a server's key (check it out of band, for
 example on the server itself, before you trust it):
 
 ```bash
-ssh-keyscan -t ed25519 -p 22 sftp.example.com 2>/dev/null | awk '$2 == "ssh-ed25519" {print $3}' | base64 -d | sha256sum
+ssh-keyscan -t ed25519 -p 22 sftp.example.com 2>/dev/null | awk '$2 == "ssh-ed25519" {print $3}' | base64 -d | sha256sum | cut -d' ' -f1
 # sha1sum for FingerprintAlgorithm::Sha1. The same digest the server shows with
 # `ssh-keygen -l -E sha256 -f /etc/ssh/ssh_host_ed25519_key.pub`, in base64 there.
 ```
 
-The key type you hash must be the one the session negotiates:
-`SecurityProfile::Modern` accepts only `ssh-ed25519` host keys; without a
-profile, libssh2 picks from the server's keys.
+The pipeline hashes the server's `ssh-ed25519` key, and a pin matches only
+the key the session negotiates. `SecurityProfile::Modern` accepts only
+`ssh-ed25519` host keys, so the examples above pass it. Without a profile,
+libssh2 may negotiate another key type (a stock OpenSSH server also has
+ECDSA and RSA keys, and libssh2 1.11 picks ECDSA there), and the pin does
+not match. A mismatch message shows the digest of whatever key the server
+sent: check that key out of band too before you pin it.
 
 A wrong pin of the right shape disconnects and throws `ConnectionException`
 — the auth handshake never starts. A pin of the wrong shape (or a SHA-256
