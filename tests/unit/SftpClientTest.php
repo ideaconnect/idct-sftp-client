@@ -562,6 +562,7 @@ final class SftpClientTest extends TestCase
         $remoteUri = 'ssh2.sftp://1/blocked';
         FakeSftpStreamWrapper::$openFailures[$remoteUri] = true;
         $this->ssh2->method('sftpStreamUri')->willReturn($remoteUri);
+        $this->ssh2->method('sftpRealpath')->willReturn('/');
 
         $this->expectException(TransferException::class);
         $this->expectExceptionMessage('Unable to open remote file for writing');

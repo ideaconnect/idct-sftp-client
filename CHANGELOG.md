@@ -2,7 +2,42 @@
 
 ## Unreleased
 
+### Bug fixes
+
+* Relative remote paths now resolve against the login directory (the
+  directory the server starts the SFTP session in) in every method. The
+  stream-based calls (`upload()`, `uploadStream()`, `resumeUpload()`,
+  `download()`, `downloadStream()`, `resumeDownload()`, `getFileList()`,
+  `fileExists()`, `walk()` and the directory helpers) looked a relative
+  path up under `/`, while `stat()`, `remove()`, `rename()` and
+  `makeDirectory()` already let the server resolve it against the login
+  directory (#35).
+  - Who sees a change: users of a server whose login directory is not
+    `/`, such as a stock OpenSSH server (the user's home directory) or a
+    chroot with a home directory inside it. Uploads with a relative
+    name (`upload($local)` without a remote name, a relative prefix such
+    as `incoming/`) failed there or wrote into `/` while their size
+    check, atomic rename and `stat()` looked elsewhere; they now land in
+    the login directory. `fileExists()`, `getFileList()` and `walk()`
+    with a relative path no longer look under `/`.
+  - Servers whose login directory is `/` (e.g. a chroot without a home
+    directory inside it) and absolute paths see no change.
+  - The cost is one extra SFTP request (`REALPATH .`) per session, at
+    the first relative path. A server that does not answer it with an
+    absolute path fails that call with `ConnectionException`;
+    `fileExists()` returns `false` instead.
+  - `Ssh2FunctionsInterface` (internal, see
+    [COMPATIBILITY.md](COMPATIBILITY.md)) has a new method,
+    `sftpRealpath()`: a custom implementation of that test seam needs it.
+
 ### Testing & CI
+
+* Functional suite: the `atmoz/sftp` fixture gives the user a home
+  directory inside its chroot, so its SFTP session starts in
+  `/home/tester` instead of `/` (the OpenSSH fixture starts in
+  `/config`). Neither server's login directory is `/` any more, and a
+  new `readme.feature` scenario writes, reads, stats, checks and lists a
+  file under a relative name on both.
 
 * Functional CI legs pull the fixture images before starting them, one
   image at a time with up to four attempts 10, 30 and 60 s apart

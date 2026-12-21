@@ -538,6 +538,20 @@ $client->upload('/var/sources/report.csv', '/abs/dest.csv');  // → /abs/dest.c
 `setRemotePrefix` is applied to BOTH sides of `rename()` (the original 0.x
 applied it only to the source — that was bug B6, fixed in 1.0).
 
+A remote path that is still relative after the prefix is applied (no
+prefix set, or a relative prefix such as `incoming/`) is relative to the
+**login directory**: the directory the server starts the SFTP session
+in. That is the user's home directory on a stock OpenSSH server, and `/`
+in a chroot that has no home directory inside it. `sftp(1)` reads
+relative paths the same way. It holds for transfers, listings and
+`fileExists()` as well as for `stat()`, `rename()`, `remove()` and
+`makeDirectory()`, so a relative prefix `incoming/` means
+`<login directory>/incoming/`. Absolute paths are used as given. The
+client asks the server for the login directory (SFTP `REALPATH .`) once
+per session, at the first relative path; when the server does not answer
+with an absolute path, the call fails with `ConnectionException`
+(`fileExists()` returns `false` instead).
+
 Every remote path (with or without a prefix) goes through `PathValidator`
 before any SFTP call. Rejected inputs: null bytes (`\0`), CR/LF and other
 C0/C1 control characters, `.` / `..` components, paths over 4096 bytes by
@@ -549,8 +563,10 @@ attackers can't smuggle traversal *through* the prefix.
 > [`malicious-paths.feature`](tests/functional/features/malicious-paths.feature)
 > (T1 traversal / T3 CR-LF / T4 length / T5 dot-component / T6 prefix bypass against the live atmoz/sftp container),
 > [`readme.feature → setRemotePrefix applies to relative paths`](tests/functional/features/readme.feature),
-> [`readme.feature → an absolute remote path bypasses the remote prefix (T6 contract)`](tests/functional/features/readme.feature).
-> **Unit tests:** [`PathValidatorTest`](tests/unit/PathValidatorTest.php) + [`Path/PathValidatorPropertyTest`](tests/unit/Path/PathValidatorPropertyTest.php) (T2 null-byte and other byte-level cases — `.feature` files can't carry those bytes literally).
+> [`readme.feature → an absolute remote path bypasses the remote prefix (T6 contract)`](tests/functional/features/readme.feature),
+> [`readme.feature → a relative remote path names the same file for every call`](tests/functional/features/readme.feature).
+> **Unit tests:** [`PathValidatorTest`](tests/unit/PathValidatorTest.php) + [`Path/PathValidatorPropertyTest`](tests/unit/Path/PathValidatorPropertyTest.php) (T2 null-byte and other byte-level cases — `.feature` files can't carry those bytes literally),
+> [`RelativeRemotePathTest`](tests/unit/RelativeRemotePathTest.php) (relative paths and the login directory).
 
 ## Error handling
 
@@ -560,7 +576,7 @@ All errors are typed exceptions extending `IDCT\Networking\Ssh\Exception\SshExce
 | Exception                    | When                                          |
 |------------------------------|-----------------------------------------------|
 | `ConfigurationException`     | Missing credentials, bad mode, invalid key path |
-| `ConnectionException`        | TCP/handshake failure, fingerprint mismatch, no SFTP session yet |
+| `ConnectionException`        | TCP/handshake failure, fingerprint mismatch, no SFTP session yet, login directory not reported |
 | `AuthenticationException`    | `ssh2_auth_*` rejected the credentials        |
 | `TransferException`          | Upload / download / SCP failure               |
 | `RemoteFilesystemException`  | Remote stat / mkdir / rmdir / rename / unlink / list failure |

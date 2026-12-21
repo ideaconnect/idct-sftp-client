@@ -106,6 +106,12 @@ final class Ssh2Functions implements Ssh2FunctionsInterface
     }
 
     /** {@inheritDoc} */
+    public function sftpRealpath(mixed $sftp, string $path): string|false
+    {
+        return @ssh2_sftp_realpath($sftp, $path);
+    }
+
+    /** {@inheritDoc} */
     public function scpRecv(mixed $session, string $remotePath, string $localPath): bool
     {
         return @ssh2_scp_recv($session, $remotePath, $localPath);

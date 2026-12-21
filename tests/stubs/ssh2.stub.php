@@ -100,6 +100,14 @@ function ssh2_sftp_rename(object $sftp, string $from, string $to): bool
     throw new \LogicException('stub');
 }
 
+/**
+ * @return string|false
+ */
+function ssh2_sftp_realpath(object $sftp, string $filename)
+{
+    throw new \LogicException('stub');
+}
+
 function ssh2_scp_recv(object $session, string $remote_file, string $local_file): bool
 {
     throw new \LogicException('stub');

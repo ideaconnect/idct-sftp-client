@@ -253,7 +253,16 @@ interface SftpClientInterface
      */
     public function getLogContext(): array;
 
-    /** @throws TransferException */
+    /**
+     * Download `$remoteFilePath` to a local file. The remote prefix is
+     * not applied; a relative `$remoteFilePath` is relative to the
+     * login directory (the directory the server starts the SFTP session
+     * in), an absolute one is used as given. The local file name
+     * defaults to the remote file's basename.
+     *
+     * @throws TransferException
+     * @throws ConnectionException the server did not report the login directory a relative path needs
+     */
     public function download(
         string $remoteFilePath,
         ?string $localFileName = null,
@@ -279,7 +288,16 @@ interface SftpClientInterface
         ?ProgressListenerInterface $progress = null,
     ): self;
 
-    /** @throws TransferException */
+    /**
+     * Upload a local file. The remote name defaults to the local file's
+     * basename and is joined to the remote prefix (an absolute name
+     * bypasses the prefix). A result that is still relative is relative
+     * to the login directory (the directory the server starts the SFTP
+     * session in); an absolute one is used as given.
+     *
+     * @throws TransferException
+     * @throws ConnectionException the server did not report the login directory a relative path needs
+     */
     public function upload(
         string $localFilePath,
         ?string $remoteFileName = null,

@@ -594,6 +594,8 @@ final class AtomicUploadAndResumeTest extends TestCase
         $this->ssh2->method('sftpStreamUri')->willReturnCallback(
             static fn(object $h, string $p): string => 'ssh2.sftp://1/' . ltrim($p, '/'),
         );
+        // Login directory `/`: the relative names keep their fixture paths.
+        $this->ssh2->method('sftpRealpath')->willReturn('/');
 
         $client->resumeUpload($local, 'dest.bin');
 
