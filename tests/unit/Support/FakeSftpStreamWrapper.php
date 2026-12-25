@@ -39,10 +39,10 @@ final class FakeSftpStreamWrapper
     public static array $deadHandles = [];
 
     /**
-     * Runs before each `lstat`, `stat`, `fstat`, `opendir`, `readdir`, `open`
-     * and `read`, with that name and the URI. A test ends the session from it
+     * Runs before each `lstat`, `stat`, `opendir`, `readdir`, `open` and
+     * `read`, with that name and the URI. A test ends the session from it
      * (see {@see $deadHandles}) at the call it picks; that call then fails
-     * already.
+     * already. It runs before an open stream's `fstat` as well.
      *
      * @var (\Closure(string, string): void)|null
      */
