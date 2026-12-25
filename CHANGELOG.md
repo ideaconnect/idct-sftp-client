@@ -288,7 +288,10 @@
       `resumeDownload()` itself; the cost is the hash (with
       `RedownloadRemoteHasher`, a download into a temporary file).
   - Everyone, hasher or not: an empty remote file now creates the
-    missing local file.
+    missing local file. It also fails where a non-empty file already
+    did: a directory as the local path is a `TransferException`, and so
+    is a target without a size, such as `php://output`, with the size
+    check on. Both used to return normally.
 
 ### Testing & CI
 
