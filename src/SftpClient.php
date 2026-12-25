@@ -1293,8 +1293,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         // the partial: the rename would put either on the
                         // destination. ext-ssh2 answers false when the server
                         // refuses the stat and when the session is dead. The
-                        // resume then goes on unchecked, and on a dead session
-                        // the write fails, which is retried.
+                        // resume then goes on unchecked; where bytes are left
+                        // to copy, a dead session fails the write, which is
+                        // retried.
                         $partialStat = fstat($remoteStream);
                         if ($partialStat !== false) {
                             if ($offset > $partialStat['size']) {

@@ -1294,6 +1294,12 @@ final class SftpContext implements Context
         Assert::assertInstanceOf(TransferException::class, $this->lastError);
     }
 
+    #[Then('/^a configuration error is reported$/')]
+    public function configurationErrorReported(): void
+    {
+        Assert::assertInstanceOf(ConfigurationException::class, $this->lastError);
+    }
+
     #[Then('/^a filesystem error is reported$/')]
     public function filesystemErrorReported(): void
     {

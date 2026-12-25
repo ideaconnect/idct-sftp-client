@@ -87,6 +87,17 @@ Feature: Atomic uploads and resume semantics
     Then the remote file "/data/explicit.bin" contains "AAAABBBBCCCCDDDD"
     And no remote partial file is left behind in "/data"
 
+  Scenario: Resume upload refuses an offset beyond the server-side partial
+    # A write at byte 8 of a 4-byte partial would leave 4 zero bytes in the
+    # gap, and the rename would put that file on the destination.
+    Given the remote file "/data/short.bin" already contains "previous"
+    And a remote partial "/data/.short.bin.resume" exists with contents "AAAA"
+    And I have a local file "short.bin" containing "AAAABBBBCCCC"
+    When I resume upload of "short.bin" to "/data/short.bin" with explicit offset 8
+    Then a configuration error is reported
+    And the remote file "/data/short.bin" contains "previous"
+    And the remote file "/data/.short.bin.resume" contains "AAAA"
+
   Scenario: Resume download with an explicit byte offset cuts the local file back to it
     # The local file is longer than the offset: the caller does not trust
     # what follows byte 4 and has it downloaded again.
