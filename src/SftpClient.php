@@ -1199,8 +1199,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * The resume-upload body, wrapped by {@see resumeUpload()} in the
      * retry loop. Auto-detects the partial size when `$offset` is null,
      * appends from there to the deterministic `.{basename}.resume`
-     * sibling, and renames onto the final path. Failures leave the
-     * partial in place so the next attempt can resume.
+     * sibling, and renames onto the final path. With an offset above 0
+     * the open partial must reach it and be no longer than the local
+     * file; a server that answers no stat of the open file is not
+     * checked. Failures leave the partial in place so the next attempt
+     * can resume.
      */
     private function doResumeUpload(
         string $localFilePath,
@@ -1210,6 +1213,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     ): true {
         $sftp = $this->requireSftp();
 
+        // A cached size would refuse the partial of a file that has grown
+        // since, and accept the longer one of a file that has shrunk.
+        clearstatcache(true, $localFilePath);
         if (! is_file($localFilePath)) {
             throw new TransferException('Local file does not exist or is not readable: ' . $localFilePath);
         }
@@ -1282,6 +1288,34 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
                 try {
                     if ($offset > 0) {
+                        // A write past the partial's end leaves zero bytes in
+                        // the gap, and bytes past the local file's end stay in
+                        // the partial: the rename would put either on the
+                        // destination. ext-ssh2 answers false when the server
+                        // refuses the stat and when the session is dead. The
+                        // resume then goes on unchecked; where bytes are left
+                        // to copy, a dead session fails the write, which is
+                        // retried.
+                        $partialStat = fstat($remoteStream);
+                        if ($partialStat !== false) {
+                            if ($offset > $partialStat['size']) {
+                                throw new ConfigurationException(\sprintf(
+                                    'Resume offset %d exceeds remote partial size %d for %s.',
+                                    $offset,
+                                    $partialStat['size'],
+                                    $partialPath,
+                                ));
+                            }
+                            if ($localSize !== false && $partialStat['size'] > $localSize) {
+                                throw new ConfigurationException(\sprintf(
+                                    'Remote partial size %d exceeds local file size %d for %s.'
+                                        . ' Offset 0 uploads the file again.',
+                                    $partialStat['size'],
+                                    $localSize,
+                                    $partialPath,
+                                ));
+                            }
+                        }
                         StreamCopier::seekOrThrow($remoteStream, $offset, 'remote partial', $partialPath);
                     }
                     StreamCopier::copy(

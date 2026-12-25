@@ -298,6 +298,34 @@
     is a target without a size, such as `php://output`, with the size
     check on. Both used to return normally.
 
+* `resumeUpload()` with an offset above 0 checks the open partial before
+  it writes (#58). An offset beyond the partial's end left zero bytes in
+  the gap, and a partial longer than the local file kept its tail; the
+  call renamed that file into place and returned normally. Both are a
+  `ConfigurationException` now, thrown before a byte is sent, and the
+  partial and the destination stay as they are. `offset: 0` uploads the
+  whole file again. The local file's size is no longer taken from PHP's
+  stat cache.
+  - Who sees a change: callers of `resumeUpload()`.
+    - An explicit offset beyond the partial's end is refused. For a local
+      file `0123456789`, offset 6 on a partial `012` uploaded
+      `012\0\0\06789`, also with the size check on, and offset 10
+      uploaded `012`.
+    - So is a partial longer than the local file: offset 4 on a 14-byte
+      partial uploaded all 14 bytes.
+    - With the size check on, the last two were a `TransferException`
+      ("File size mismatch").
+    - In 1.0.2 such a file reached only a destination that did not exist
+      yet: an OpenSSH server refused the rename onto an existing one.
+      Since #34 an existing file is replaced too.
+    - A local file that grew after PHP last read its size no longer fails
+      with "File size mismatch" (size check on) or "Resume offset ...
+      exceeds local file size" (null offset). One that shrank is compared
+      with its new size.
+    - A resumed attempt above offset 0, with a null offset too, costs one
+      more SFTP request. A server that refuses that request is not
+      checked.
+
 * `uploadDirectory()` no longer takes a dead session for "the file is not
   there". ext-ssh2 answers a stat with the same `false` for both, so after
   a drop `ConflictPolicy::Skip` and `Fail` took the existing files for

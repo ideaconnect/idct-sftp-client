@@ -373,12 +373,19 @@ interface SftpClientInterface
      * the partial and resumes from its current size — pass an explicit
      * offset only when you have authoritative external knowledge.
      *
+     * With an offset above 0 the partial must hold at least that many
+     * bytes and no more than the local file. Anything else is refused
+     * before a byte is sent; `offset: 0` uploads the whole file again.
+     * The client reads the partial's size from the open file: a server
+     * that refuses that request is not checked.
+     *
      * Failures preserve the partial so the next call can pick up where this
      * one left off (contrast with {@see upload()} atomic mode, which unlinks
      * the partial on failure).
      *
      * @throws TransferException stream copy / open / rename failed
-     * @throws ConfigurationException negative offset, or offset beyond the local file
+     * @throws ConfigurationException negative offset, offset beyond the local file or beyond the
+     *     partial, or a partial longer than the local file
      * @throws ConnectionException the session was found dropped at the size check or at the
      *     final rename and was not restored, or the server did not report the login directory a relative path needs
      */

@@ -350,7 +350,8 @@ For resumable transfers on flaky links:
 // Auto-detect offset from any existing partial.
 $client->resumeUpload('/local/giant.iso', '/remote/giant.iso');
 
-// Or pass an explicit byte offset.
+// Or pass an explicit byte offset. The partial on the server must reach it
+// and be no longer than the local file.
 $client->resumeUpload('/local/giant.iso', '/remote/giant.iso', offset: 1_500_000);
 
 // Downloads mirror it.
@@ -369,6 +370,10 @@ Behaviour:
   On success the partial is renamed onto the final path. **On failure
   the partial is preserved** so the next call can pick up where this
   one left off — opposite of atomic upload, which unlinks the partial.
+  With an offset above 0, detected or given, the partial must hold at
+  least that many bytes and no more than the local file, or the call
+  throws `ConfigurationException` before it sends anything; `offset: 0`
+  uploads the whole file again.
 - `resumeDownload` appends to the local file; if the local size and the
   offset both equal the remote size, it's a clean no-op. An explicit
   `offset:` needs a local file of at least that size, and the file is cut
@@ -379,10 +384,11 @@ Behaviour:
 
 > **Verified by Behat:**
 > [`atomic-and-resume.feature`](tests/functional/features/atomic-and-resume.feature)
-> (atomic round-trip, **replacing an existing file with `upload()` / `uploadStream()` / `resumeUpload()`**, **an upload onto a directory leaves it alone**, resume from server-side partial, resume download into a partial local, noop when already complete, **resume upload with explicit `offset:` arg**, **resume download with explicit `offset:` onto a longer local file**),
+> (atomic round-trip, **replacing an existing file with `upload()` / `uploadStream()` / `resumeUpload()`**, **an upload onto a directory leaves it alone**, resume from server-side partial, resume download into a partial local, noop when already complete, **resume upload with explicit `offset:` arg**, **resume upload refuses an offset beyond the partial**, **resume download with explicit `offset:` onto a longer local file**),
 > [`directory-policies.feature → uploadDirectory with onConflict=Overwrite replaces pre-existing remote files`](tests/functional/features/directory-policies.feature),
 > [`readme.feature → disableAtomicUploads writes the destination directly (no partial)`](tests/functional/features/readme.feature).
 > **Unit tests:** [`AtomicUploadAndResumeTest`](tests/unit/AtomicUploadAndResumeTest.php),
+> [`ResumeUploadOffsetTest`](tests/unit/ResumeUploadOffsetTest.php),
 > [`ResumeDownloadOffsetTest`](tests/unit/ResumeDownloadOffsetTest.php),
 > [`AtomicReplaceTest`](tests/unit/AtomicReplaceTest.php).
 > **Runnable:** [`examples/03-resume-upload.php`](examples/03-resume-upload.php).
