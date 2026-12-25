@@ -10,11 +10,17 @@ use IDCT\Networking\Ssh\Checksum\RedownloadRemoteHasher;
 use IDCT\Networking\Ssh\Checksum\RemoteHasherInterface;
 use IDCT\Networking\Ssh\Checksum\ShellSumRemoteHasher;
 use IDCT\Networking\Ssh\Exception\TransferException;
+use IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
+use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
+use IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper;
+use IDCT\Networking\Ssh\Tests\Support\RecordingProgressListener;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -41,6 +47,12 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(\IDCT\Networking\Ssh\Exception\SshException::class)]
 final class RemoteHasherTest extends TestCase
 {
+    /** What `/source.bin` holds in the resumeDownload() tests. */
+    private const RESUMED = 'AAAABBBBCCCC';
+
+    /** Remote files opened since {@see resumingClient()}. */
+    private int $remoteOpens = 0;
+
     private SftpFixture $fixture;
     private object $session;
     private object $sftpHandle;
@@ -416,11 +428,195 @@ final class RemoteHasherTest extends TestCase
         $ref->invoke($client, '/path/that/does/not/exist.bin', '/remote');
     }
 
+    // ─── resumeDownload() of a finished file (#59) ──────────────────
+
+    /**
+     * @return iterable<string, array{?int}>
+     */
+    public static function offsetsForAFinishedFile(): iterable
+    {
+        yield 'null offset' => [null];
+        yield 'explicit offset at the remote size' => [12];
+    }
+
+    #[DataProvider('offsetsForAFinishedFile')]
+    public function testResumeDownloadReportsADamagedFileOnEveryCall(?int $offset): void
+    {
+        $client = $this->resumingClient();
+        $hasher = $this->resumeHasher();
+        $client->setRemoteHasher($hasher);
+        $local = $this->localCopy('xxxx');
+
+        $this->assertResumeMismatch($client, $local);
+        $this->assertResumeMismatch($client, $local, $offset);
+
+        self::assertSame(2, $hasher->calls);
+        self::assertSame(1, $this->remoteOpens);
+        self::assertSame('xxxxBBBBCCCC', file_get_contents($local));
+    }
+
+    #[DataProvider('offsetsForAFinishedFile')]
+    public function testResumeDownloadHashesAMatchingFileOnceAndDoesNotOpenIt(?int $offset): void
+    {
+        $client = $this->resumingClient();
+        $hasher = $this->resumeHasher();
+        $client->setRemoteHasher($hasher);
+        $progress = new RecordingProgressListener();
+
+        $client->resumeDownload('/source.bin', $this->localCopy(self::RESUMED), $offset, $progress);
+
+        self::assertSame(1, $hasher->calls);
+        self::assertSame(0, $this->remoteOpens);
+        self::assertSame(['started', 'completed'], $progress->eventNames());
+    }
+
+    public function testResumeDownloadDoesNotRetryAMismatchOnAFinishedFile(): void
+    {
+        $client = $this->resumingClient(new ExponentialBackoffRetryPolicy(5, 1, 1, 0.0));
+        $client->setRemoteHasher($this->resumeHasher());
+        $logger = new CapturingLogger();
+        $client->setLogger($logger);
+        $progress = new RecordingProgressListener();
+
+        $this->assertResumeMismatch($client, $this->localCopy('xxxxBBBBCCCC'), progress: $progress);
+
+        self::assertSame(['started', 'failed'], $progress->eventNames());
+        self::assertTrue($logger->hasMessageContaining('resume download start'));
+        self::assertFalse($logger->hasMessageContaining('noop'));
+    }
+
+    public function testARetryAfterAFailedHashComparesTheFileAgain(): void
+    {
+        $client = $this->resumingClient(new ExponentialBackoffRetryPolicy(5, 1, 1, 0.0));
+        $hasher = $this->resumeHasher(new TransferException('Failed to copy the file to hash it'));
+        $client->setRemoteHasher($hasher);
+        $local = $this->localCopy('AAAA');
+
+        $client->resumeDownload('/source.bin', $local);
+
+        self::assertSame(2, $hasher->calls);
+        self::assertSame(1, $this->remoteOpens);
+        self::assertSame(self::RESUMED, file_get_contents($local));
+    }
+
+    public function testARetryAfterAFailedHashReportsADamagedFile(): void
+    {
+        $client = $this->resumingClient(new ExponentialBackoffRetryPolicy(5, 1, 1, 0.0));
+        $hasher = $this->resumeHasher(new TransferException('Failed to copy the file to hash it'));
+        $client->setRemoteHasher($hasher);
+
+        $this->assertResumeMismatch($client, $this->localCopy('xxxx'));
+
+        self::assertSame(2, $hasher->calls);
+        self::assertSame(1, $this->remoteOpens);
+    }
+
+    public function testResumeDownloadAsksAgainAfterAHasherFailure(): void
+    {
+        $client = $this->resumingClient();
+        $hasher = $this->resumeHasher(new TransferException('The hasher is unavailable'));
+        $client->setRemoteHasher($hasher);
+        $local = $this->localCopy('xxxx');
+
+        try {
+            $client->resumeDownload('/source.bin', $local);
+            self::fail('expected the hasher to fail');
+        } catch (TransferException $e) {
+            self::assertSame('The hasher is unavailable', $e->getMessage());
+        }
+        $this->assertResumeMismatch($client, $local);
+
+        self::assertSame(2, $hasher->calls);
+    }
+
+    public function testResumeDownloadHashesTheFileUnderTheLocalPrefix(): void
+    {
+        $client = $this->resumingClient();
+        $hasher = $this->resumeHasher();
+        $client->setRemoteHasher($hasher);
+        $client->setLocalPrefix($this->fixture->rootDir . '/');
+        $this->localCopy(self::RESUMED);
+
+        $client->resumeDownload('/source.bin', 'local.bin');
+
+        self::assertSame(1, $hasher->calls);
+    }
+
     // ─── helpers ────────────────────────────────────────────────────
 
-    private function newConnectedClient(bool $atomic = false): SftpClient
+    /** A client that can resume `/source.bin`, which holds {@see RESUMED}. */
+    private function resumingClient(?RetryPolicyInterface $policy = null): SftpClient
     {
-        $client = new SftpClient(false, $this->ssh2, new NoRetryPolicy(), $atomic);
+        $this->fixture->writeRemote('/source.bin', self::RESUMED);
+        FakeSftpStreamWrapper::$beforeCall = function (string $call): void {
+            if ($call === 'open') {
+                ++$this->remoteOpens;
+            }
+        };
+        $this->ssh2->method('sftpStat')->willReturn(['size' => \strlen(self::RESUMED)]);
+        $this->ssh2->method('sftpStreamUri')->willReturnCallback(
+            static fn(object $h, string $p): string => 'ssh2.sftp://1/' . ltrim($p, '/'),
+        );
+
+        return $this->newConnectedClient(policy: $policy);
+    }
+
+    /**
+     * A hasher that answers with the SHA-256 of {@see RESUMED} and counts
+     * the questions. The errors given here are thrown first, one each.
+     */
+    private function resumeHasher(TransferException ...$failures): RemoteHasherInterface
+    {
+        return new class (hash('sha256', self::RESUMED), $failures) implements RemoteHasherInterface {
+            public int $calls = 0;
+
+            /** @param array<TransferException> $failures */
+            public function __construct(private readonly string $digest, private array $failures) {}
+
+            public function algorithm(): string
+            {
+                return 'sha256';
+            }
+
+            public function hash(SftpClient $client, string $remotePath): string
+            {
+                ++$this->calls;
+                $failure = array_shift($this->failures);
+                if ($failure !== null) {
+                    throw $failure;
+                }
+
+                return $this->digest;
+            }
+        };
+    }
+
+    /** @return string the path of a local file that holds $content */
+    private function localCopy(string $content): string
+    {
+        $path = $this->fixture->rootDir . '/local.bin';
+        file_put_contents($path, $content);
+
+        return $path;
+    }
+
+    private function assertResumeMismatch(
+        SftpClient $client,
+        string $local,
+        ?int $offset = null,
+        ?RecordingProgressListener $progress = null,
+    ): void {
+        try {
+            $client->resumeDownload('/source.bin', $local, $offset, $progress);
+            self::fail('expected a checksum mismatch');
+        } catch (TransferException $e) {
+            self::assertStringStartsWith('Checksum mismatch (sha256) for /source.bin: ', $e->getMessage());
+        }
+    }
+
+    private function newConnectedClient(bool $atomic = false, ?RetryPolicyInterface $policy = null): SftpClient
+    {
+        $client = new SftpClient(false, $this->ssh2, $policy ?? new NoRetryPolicy(), $atomic);
         $client->setCredentials(Credentials::withPassword('alice', 'secret'));
         $this->ssh2->method('connect')->willReturn($this->session);
         $this->ssh2->method('authPassword')->willReturn(true);

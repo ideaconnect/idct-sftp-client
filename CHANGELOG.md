@@ -208,8 +208,10 @@
 
 * `resumeDownload()` with an explicit `$offset` writes from that offset
   (#57). It opened the local file for appending and never cut it, so the
-  downloaded bytes went to the file's end wherever the offset pointed,
-  and the call returned normally with a damaged file.
+  downloaded bytes went to the file's end wherever the offset pointed.
+  With the size check off, the default, the call returned normally with
+  a damaged file; with it on, the call reported "File size mismatch" and
+  left the same damaged file.
   - Who sees a change: callers of `resumeDownload()` who pass an offset
     above 0.
     - A local file longer than the offset is cut back to it. The bytes
@@ -219,7 +221,8 @@
     - An offset beyond the local file's size is a
       `ConfigurationException`, also for a missing file and for a target
       without a size such as `php://output`. The call used to write the
-      tail there and return normally.
+      tail there, and then return normally with the size check off or
+      report "File size mismatch" with it on.
     - An offset equal to the remote size no longer returns early when
       the local file has another size.
     - A destination that is longer than the offset and cannot be cut (a
@@ -266,6 +269,26 @@
   - An entry that a live server cannot stat is still `Other` and still
     in `skipped`. Without a drop, the cost is one more stat per listed
     directory and one fewer per downloaded file.
+
+* With a remote hasher installed, `resumeDownload()` compares a finished
+  file before it returns (#59). A call on a local file that already had
+  the remote size never asked the hasher, so a damaged file that one
+  call reported as "Checksum mismatch" passed on the next one. An empty
+  remote file with no local file counted as finished too, and no file
+  was created.
+  - Who sees a change: callers of `resumeDownload()` with
+    `setRemoteHasher()`.
+    - A finished local file that differs from the remote one is a
+      "Checksum mismatch" on every call. It used to be reported once,
+      and the next call returned normally. `offset: 0` downloads the
+      file again.
+    - A retry after a failed hash asks the hasher again. It used to
+      return without a comparison.
+    - A matching finished file is still not downloaded by
+      `resumeDownload()` itself; the cost is the hash (with
+      `RedownloadRemoteHasher`, a download into a temporary file).
+  - Everyone, hasher or not: an empty remote file now creates the
+    missing local file.
 
 ### Testing & CI
 

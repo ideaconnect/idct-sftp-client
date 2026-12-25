@@ -1353,8 +1353,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * The resume-download body, wrapped by {@see resumeDownload()} in the
      * retry loop. Auto-detects the local file size when `$offset` is null,
      * seeks the remote stream to that offset, cuts a longer local file back
-     * to it and appends from there. No-ops cleanly when the offset and the
-     * local size both equal the remote size.
+     * to it and appends from there. Copies nothing when the offset and the
+     * local size both equal the remote size and the local file exists; a
+     * remote hasher still compares the two, and a mismatch throws.
      */
     private function doResumeDownload(
         string $remoteFilePath,
@@ -1403,11 +1404,21 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ]);
         $started = microtime(true);
 
-        if ($offset === $remoteSize && $localSize === $remoteSize) {
-            // Already complete on disk. Skip the I/O so the resume call is a
-            // safe no-op when callers retry after a previous success. Fire
-            // started + completed so listeners still see a clean lifecycle.
+        if ($offset === $remoteSize && $localSize === $remoteSize && is_file($savePath)) {
+            // Already complete on disk: nothing to copy, so a resume call is
+            // safe when callers retry. A remote hasher still compares the
+            // digests, because an earlier call may have left a file that
+            // differs. is_file() is here because a missing file counts as
+            // size 0, and an empty remote file still has to be created.
             $progress?->started('resumeDownload', $remoteSize);
+
+            try {
+                $this->verifyRemoteHash($savePath, $remoteFilePath);
+            } catch (\Throwable $e) {
+                $progress?->failed($e);
+
+                throw $e;
+            }
             $progress?->completed($remoteSize);
             $this->log('info', 'SFTP resume download noop', [
                 'remote' => $remoteFilePath,
@@ -1438,10 +1449,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
 
                 try {
-                    // 'ab' writes at the end of the file, so a longer one is
-                    // cut back to the offset first. The `@` drops the warning
-                    // for a stream that cannot be truncated: the false return
-                    // becomes the exception, which is not retryable.
+                    // 'ab' also opens a destination that refuses every `+`
+                    // mode. It writes at the end of the file, so a longer one
+                    // is cut back to the offset first. The `@` drops the
+                    // warning for a stream that cannot be truncated: the false
+                    // return becomes the exception, which is not retryable.
                     if ($offset > 0 && $localSize > $offset && ! @ftruncate($localStream, $offset)) {
                         throw new TransferException(\sprintf(
                             'Could not truncate the local file to resume offset %d: %s',
@@ -1597,7 +1609,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      *
      * Called at the end of upload / resumeUpload / download /
      * resumeDownload — after size verification but before progress
-     * `completed()`.
+     * `completed()`. `resumeDownload()` also calls it for a file that is
+     * already complete, where nothing was copied.
      */
     private function verifyRemoteHash(string $localPath, string $remotePath): void
     {
