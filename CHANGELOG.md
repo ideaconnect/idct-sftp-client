@@ -206,6 +206,29 @@
   - A policy that gives up leaves the stream where the failure left it,
     as before: the client seeks only before a retry it will make.
 
+* `resumeDownload()` with an explicit `$offset` writes from that offset
+  (#57). It opened the local file for appending and never cut it, so the
+  downloaded bytes went to the file's end wherever the offset pointed,
+  and the call returned normally with a damaged file.
+  - Who sees a change: callers of `resumeDownload()` who pass an offset
+    above 0.
+    - A local file longer than the offset is cut back to it. The bytes
+      used to go to the file's end.
+    - A retry after a failure in the middle of the copy starts at the
+      offset again. It used to append the bytes a second time.
+    - An offset beyond the local file's size is a
+      `ConfigurationException`, also for a missing file and for a target
+      without a size such as `php://output`. The call used to write the
+      tail there and return normally.
+    - An offset equal to the remote size no longer returns early when
+      the local file has another size.
+    - A destination that is longer than the offset and cannot be cut (a
+      stream wrapper without truncate support) fails with
+      `TransferException`.
+  - A null offset behaves as before. So does offset 0, except for an
+    empty remote file: a local file that held data is now emptied, where
+    the call used to leave it.
+
 * `downloadDirectory()` and `walk()` no longer lose entries when the SSH
   session drops (#56). ext-ssh2 returns the same `false` for a refused
   request and for a dead session, and the directory operations took

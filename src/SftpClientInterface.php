@@ -320,11 +320,16 @@ interface SftpClientInterface
      * its current size; if the local file is missing or empty, this behaves
      * as a fresh download.
      *
-     * No-op (and returns successfully) when the local size already matches
-     * the remote size — safe to call after a previous successful resume.
+     * An explicit `$offset` needs a local file of at least that size. A
+     * longer file is cut back to the offset before the copy, so what was
+     * past it is downloaded again.
      *
-     * @throws TransferException stream copy / open / seek failed
-     * @throws ConfigurationException negative offset, or offset beyond the remote file
+     * No-op (and returns successfully) when the offset and the local size
+     * both match the remote size — safe to call after a previous successful
+     * resume.
+     *
+     * @throws TransferException stream copy / open / seek failed, or a longer local file could not be truncated
+     * @throws ConfigurationException negative offset, or offset beyond the remote file or beyond the local file
      */
     public function resumeDownload(
         string $remoteFilePath,

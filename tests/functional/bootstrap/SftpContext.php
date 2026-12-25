@@ -1178,6 +1178,16 @@ final class SftpContext implements Context
         }
     }
 
+    #[When('/^I resume download of "([^"]+)" to "([^"]+)" with explicit offset (\d+)$/')]
+    public function iResumeDownloadWithOffset(string $remotePath, string $localName, int $offset): void
+    {
+        try {
+            $this->requireClient()->resumeDownload($remotePath, $this->tmpDir . '/' . $localName, $offset);
+        } catch (\Throwable $e) {
+            $this->lastError = $e;
+        }
+    }
+
     #[When('/^I install a ShellSumRemoteHasher$/')]
     public function installShellSumRemoteHasher(): void
     {
