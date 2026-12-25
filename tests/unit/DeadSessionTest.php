@@ -1039,6 +1039,7 @@ final class DeadSessionTest extends TestCase
         }
         $stream = fopen($source, 'rb');
         self::assertNotFalse($stream);
+
         try {
             $client->uploadStream($stream, '/x.txt');
         } finally {

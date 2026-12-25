@@ -53,3 +53,19 @@ Feature: Behaviour under controlled network faults
     Then no error is reported
     And the local file "blip-back/a.txt" contains "aaa"
     And the local file "blip-back/sub/b.txt" contains "bb"
+
+  Scenario: uploadDirectory with onConflict=Skip keeps an existing file when the session dropped before the call
+    Given the remote file "/data/blip-up/old.txt" already contains "SERVER"
+    And I have a local directory "blip-up" with files:
+      | path      | contents |
+      | old.txt   | LOCAL    |
+      | new.txt   | new      |
+      | sub/a.txt | aaa      |
+    And the "sftp-fault" proxy is disabled
+    And the "sftp-fault" proxy is enabled
+    When I uploadDirectory "blip-up" to "/data/blip-up" with policies "onConflict=Skip"
+    Then no error is reported
+    And the upload result reports 1 skipped entry
+    And the remote file "/data/blip-up/old.txt" contains "SERVER"
+    And the remote file "/data/blip-up/new.txt" contains "new"
+    And the remote file "/data/blip-up/sub/a.txt" contains "aaa"
