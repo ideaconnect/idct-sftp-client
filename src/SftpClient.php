@@ -1911,9 +1911,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $prefixedRoot = rtrim(PathValidator::joinRemote($this->remotePrefix, $remoteDir), '/');
         $remoteDir = rtrim($remoteDir, '/');
 
-        $sftp = $this->requireSftp();
-        if ($createRemoteDir && $this->ssh2->sftpStat($sftp, $prefixedRoot) === false) {
-            $this->ssh2->sftpMkdir($sftp, $prefixedRoot, 0o755, true);
+        // Throws at once on a client that never connected.
+        $this->requireSftp();
+        if ($createRemoteDir) {
+            // A refusal is not an error here: each file's upload says whether
+            // the directory is there.
+            $this->ensureRemoteDirectory($prefixedRoot, true);
         }
 
         $localRoot = rtrim($localDir, \DIRECTORY_SEPARATOR);
@@ -1997,8 +2000,6 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         array &$skipped,
         array &$failures,
     ): void {
-        $sftp = $this->requireSftp();
-
         $iter = new \DirectoryIterator($localDir);
         foreach ($iter as $info) {
             if ($info->isDot()) {
@@ -2050,8 +2051,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     // the prefix on its own, and joining twice would
                     // double it for a relative prefix.
                     $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
-                    if ($this->ssh2->sftpStat($sftp, $prefixedPath) === false
-                        && ! $this->ssh2->sftpMkdir($sftp, $prefixedPath, 0o755, false)) {
+                    if (! $this->ensureRemoteDirectory($prefixedPath, false)) {
                         throw new RemoteFilesystemException(
                             'uploadDirectory(): unable to create remote directory ' . $prefixedPath,
                         );
@@ -2082,6 +2082,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             // File (or symlink-to-file under Follow): apply conflict
             // policy first, then delegate to upload().
             try {
+                // A failed reconnect leaves no session. Without this check,
+                // upload() would wait through the whole retry policy for
+                // every file that is left.
+                $this->requireSftp();
+
                 // See the directory branch above: computed inside the
                 // try so that a rejected path becomes this file's own
                 // failure, not an abort of the whole call.
@@ -2116,6 +2121,27 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 $failures[] = new DirectoryFailure($localPath, $e->getMessage(), $e::class);
             }
         }
+    }
+
+    /**
+     * Create the remote directory `$path` unless something is there already.
+     * The stat and the mkdir are retried as one step, because the mkdir may
+     * have reached the server before the session dropped.
+     *
+     * @return bool false when a live server refused the mkdir
+     * @throws ConnectionException the session is dead, or there is none
+     */
+    private function ensureRemoteDirectory(string $path, bool $recursive): bool
+    {
+        return $this->retryRead('uploadDirectory', function () use ($path, $recursive): bool {
+            if ($this->statRemote($path) !== false
+                || $this->ssh2->sftpMkdir($this->requireSftp(), $path, 0o755, $recursive)) {
+                return true;
+            }
+            $this->assertSessionAlive();
+
+            return false;
+        });
     }
 
     /**

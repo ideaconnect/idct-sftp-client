@@ -276,6 +276,7 @@ final class DirectoryPolicyTest extends TestCase
         $this->ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
         $this->ssh2->method('connect')->willReturn($this->session);
         $this->ssh2->method('authPassword')->willReturn(true);
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftp')->willReturn($this->sftpHandle);
         $this->ssh2->method('sftpStreamUri')->willReturnCallback(
             static fn(object $h, string $p): string => 'ssh2.sftp://1/' . ltrim($p, '/'),

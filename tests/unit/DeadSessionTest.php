@@ -762,6 +762,128 @@ final class DeadSessionTest extends TestCase
         self::assertSame([], $policy->asked);
     }
 
+    // ─── uploadDirectory(): directories ───────────────────────────────
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function dropsAtADirectory(): iterable
+    {
+        foreach (['a subdirectory' => '/dst/sub', '$remoteDir' => '/dst'] as $what => $path) {
+            yield $what . ', at its stat' => [$path, 'sftpStat'];
+            yield $what . ', at its mkdir' => [$path, 'sftpMkdir'];
+            yield $what . ', after a mkdir whose answer is lost' => [$path, 'sftpMkdirAnswer'];
+        }
+    }
+
+    #[DataProvider('dropsAtADirectory')]
+    public function testUploadDirectoryCreatesADirectoryAcrossADroppedSession(string $path, string $call): void
+    {
+        $this->fixture->writeRemote('/src/sub/a.txt', 'a');
+        $this->fixture->writeRemote('/src/sub/nested/b.txt', 'bb');
+        if ($path !== '/dst') {
+            mkdir($this->fixture->rootDir . '/dst');
+        }
+        $this->dropAt($call, $path);
+
+        $result = $this->client()->uploadDirectory($this->source(), '/dst');
+
+        self::assertSame('a', $this->fixture->readRemote('/dst/sub/a.txt'));
+        self::assertSame('bb', $this->fixture->readRemote('/dst/sub/nested/b.txt'));
+        self::assertSame(2, $result->filesTransferred);
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testUploadDirectoryBestEffortThrowsWhenTheRemoteDirCannotBeCheckedWithoutARetry(): void
+    {
+        $this->fixture->writeRemote('/src/a.txt', 'a');
+        $client = $this->client(new NoRetryPolicy());
+        $this->dropSession();
+
+        $this->expectException(ConnectionException::class);
+        $client->uploadDirectory($this->source(), '/dst', bestEffort: true);
+    }
+
+    /**
+     * @return iterable<string, array{ConflictPolicy}>
+     */
+    public static function policiesThatSend(): iterable
+    {
+        yield 'Overwrite' => [ConflictPolicy::Overwrite];
+        yield 'Skip' => [ConflictPolicy::Skip];
+    }
+
+    #[DataProvider('policiesThatSend')]
+    public function testUploadDirectoryBestEffortStopsAskingThePolicyWhenTheServerStaysGone(
+        ConflictPolicy $onConflict,
+    ): void {
+        [, $existing] = $this->plantUpload();
+        $policy = $this->countingPolicy();
+
+        $result = $this->client($policy)->uploadDirectory(
+            $this->source(),
+            '/dst',
+            progress: $this->dropAfterFirstFile(serverIsGone: true),
+            onConflict: $onConflict,
+            bestEffort: true,
+        );
+
+        self::assertSame($this->sources($existing), $this->failedPaths($result));
+        self::assertSame(array_fill(0, 2, ConnectionException::class), $this->failureClasses($result));
+        // Only the first of them can reconnect: the other must not wait for
+        // the policy without a session.
+        self::assertSame([1], $policy->asked);
+    }
+
+    public function testUploadDirectoryBestEffortAsksOncePerDirectoryWhenTheServerStaysGone(): void
+    {
+        foreach (['one', 'two', 'three'] as $name) {
+            mkdir($this->source() . '/' . $name, recursive: true);
+        }
+        mkdir($this->fixture->rootDir . '/dst');
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        $this->dropSession();
+        $this->serverIsGone = true;
+
+        $result = $client->uploadDirectory($this->source(), '/dst', createRemoteDir: false, bestEffort: true);
+
+        self::assertSame(array_fill(0, 3, ConnectionException::class), $this->failureClasses($result));
+        self::assertSame([1, 1, 1], $policy->asked);
+    }
+
+    public function testUploadDirectorySendsTheFilesWhenALiveServerCanNeitherStatNorCreateTheRemoteDir(): void
+    {
+        $this->fixture->writeRemote('/src/a.txt', 'a');
+        mkdir($this->fixture->rootDir . '/dst');
+        // The stat says nothing, and the mkdir is refused: it exists.
+        $this->unstatable['/dst'] = true;
+        $policy = $this->countingPolicy();
+
+        $result = $this->client($policy)->uploadDirectory($this->source(), '/dst');
+
+        self::assertSame('a', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame(1, $this->sessions);
+        self::assertSame([], $policy->asked);
+    }
+
+    public function testUploadDirectoryRefusedSubdirectoryOfALiveServerIsNotAConnectionProblem(): void
+    {
+        $this->fixture->writeRemote('/src/sub/a.txt', 'a');
+        mkdir($this->fixture->rootDir . '/dst/sub', recursive: true);
+        $this->unstatable['/dst/sub'] = true;
+        $client = $this->client();
+
+        try {
+            $client->uploadDirectory($this->source(), '/dst');
+            self::fail('expected RemoteFilesystemException');
+        } catch (RemoteFilesystemException $e) {
+            self::assertStringContainsString('unable to create remote directory /dst/sub', $e->getMessage());
+            self::assertSame(1, $this->sessions);
+        }
+    }
+
     // ─── the fake server ──────────────────────────────────────────────
 
     private function client(?RetryPolicyInterface $policy = null): SftpClient
