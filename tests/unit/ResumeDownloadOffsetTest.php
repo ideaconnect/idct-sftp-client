@@ -272,6 +272,8 @@ final class ResumeDownloadOffsetTest extends TestCase
         // call: nothing is left to autoload there.
         $client->resumeDownload(self::REMOTE_SOURCE, $this->localFile('AAAAxxxx'), 4);
         $local = $this->localFile('AAAA');
+        // PHP 8.2 keeps the warm-up's size cached through our own writes.
+        clearstatcache();
         filesize($local);
         $process = proc_open(
             [\PHP_BINARY, '-r', 'file_put_contents($argv[1], "xxxx", FILE_APPEND);', '--', $local],
