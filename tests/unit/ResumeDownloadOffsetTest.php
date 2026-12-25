@@ -6,6 +6,7 @@ namespace IDCT\Networking\Ssh\Tests;
 
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Checksum\RemoteHasherInterface;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\TransferException;
 use IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy;
@@ -14,6 +15,7 @@ use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
 use IDCT\Networking\Ssh\Tests\Support\FlakyRemoteStreamWrapper;
+use IDCT\Networking\Ssh\Tests\Support\NoUpdateModeStreamWrapper;
 use IDCT\Networking\Ssh\Tests\Support\RecordingProgressListener;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -83,6 +85,7 @@ final class ResumeDownloadOffsetTest extends TestCase
     protected function tearDown(): void
     {
         FlakyRemoteStreamWrapper::unregister();
+        NoUpdateModeStreamWrapper::unregister();
     }
 
     public function testARetryStartsAtTheExplicitOffsetAgain(): void
@@ -313,7 +316,74 @@ final class ResumeDownloadOffsetTest extends TestCase
         self::assertSame(self::CONTENT, file_get_contents($local));
     }
 
+    /**
+     * @return iterable<string, array{?int, bool}>
+     */
+    public static function emptyDownloadsWithoutALocalFile(): iterable
+    {
+        yield 'null offset' => [null, false];
+        yield 'offset zero' => [0, false];
+        yield 'null offset, with a hasher' => [null, true];
+        yield 'offset zero, with a hasher' => [0, true];
+    }
+
+    #[DataProvider('emptyDownloadsWithoutALocalFile')]
+    public function testAnEmptyRemoteFileCreatesTheMissingLocalFile(?int $offset, bool $withHasher): void
+    {
+        $this->fixture->writeRemote(self::REMOTE_SOURCE, '');
+        $this->remoteSize = 0;
+        $local = $this->localFile(null);
+        $client = $this->client();
+        if ($withHasher) {
+            $client->setRemoteHasher($this->hasherOf(''));
+        }
+
+        $client->resumeDownload(self::REMOTE_SOURCE, $local, $offset);
+
+        self::assertFileExists($local);
+        self::assertSame('', file_get_contents($local));
+    }
+
+    public function testOffsetZeroDownloadsADifferingFinishedFileAgain(): void
+    {
+        $local = $this->localFile('xxxxBBBBCCCC');
+        $client = $this->client();
+        $client->setRemoteHasher($this->hasherOf(self::CONTENT));
+
+        $client->resumeDownload(self::REMOTE_SOURCE, $local, 0);
+
+        self::assertSame(self::CONTENT, file_get_contents($local));
+    }
+
+    public function testResumesIntoADestinationThatOpensInNoUpdateMode(): void
+    {
+        $local = $this->localFile('AAAA');
+        NoUpdateModeStreamWrapper::register($this->fixture->rootDir);
+
+        $this->client()->resumeDownload(self::REMOTE_SOURCE, NoUpdateModeStreamWrapper::uri('local.bin'));
+
+        self::assertSame(self::CONTENT, file_get_contents($local));
+    }
+
     // ─── helpers ──────────────────────────────────────────────────────
+
+    /** A hasher that answers with the SHA-256 of $content, whatever the path. */
+    private function hasherOf(string $content): RemoteHasherInterface
+    {
+        return new class (hash('sha256', $content)) implements RemoteHasherInterface {
+            public function __construct(private readonly string $digest) {}
+
+            public function algorithm(): string
+            {
+                return 'sha256';
+            }
+
+            public function hash(SftpClient $client, string $remotePath): string
+            {
+                return $this->digest;
+            }
+        };
+    }
 
     private function client(?RetryPolicyInterface $policy = null): SftpClient
     {

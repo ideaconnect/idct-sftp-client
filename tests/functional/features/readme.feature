@@ -76,6 +76,14 @@ Feature: README examples — every documented code sample backed by a scenario
     When I upload "checked.txt" to "/data/checked.txt"
     Then the remote file "/data/checked.txt" contains "verified content"
 
+  Scenario: Resuming a finished download with a RedownloadRemoteHasher compares it with the remote file
+    Given the client uses a RedownloadRemoteHasher with algorithm "sha256"
+    And I have a local file "finished.bin" containing "xxxxBBBBCCCC"
+    And the remote file "/data/finished.bin" already contains "AAAABBBBCCCC"
+    When I resume download of "/data/finished.bin" to "finished.bin"
+    Then a transfer error is reported
+    And the local file "finished.bin" contains "xxxxBBBBCCCC"
+
   # ─── README § Prefixes ─────────────────────────────────────────────
 
   Scenario: setRemotePrefix applies to relative paths
