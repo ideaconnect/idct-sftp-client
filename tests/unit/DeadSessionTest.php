@@ -984,6 +984,32 @@ final class DeadSessionTest extends TestCase
         }
     }
 
+    #[DataProvider('dropsAroundTheFirstFile')]
+    public function testUploadDirectoryOverwriteReportsADropAtAFileAsATransferProblemWithoutARetry(string $event): void
+    {
+        $this->plantUpload();
+        $client = $this->client(new NoRetryPolicy())->setChunkSize(4);
+
+        $this->expectException(TransferException::class);
+        $client->uploadDirectory($this->source(), '/dst', progress: $this->onFirst($event, $this->dropSession(...)));
+    }
+
+    public function testUploadDirectoryThrowsOnAClientThatNeverConnected(): void
+    {
+        mkdir($this->source());
+        $policy = $this->countingPolicy();
+        $client = new SftpClient(ssh2: $this->ssh2, retryPolicy: $policy);
+
+        try {
+            // Nothing to send and no $remoteDir to create: only the check at
+            // the top can notice.
+            $client->uploadDirectory($this->source(), '/dst', createRemoteDir: false, bestEffort: true);
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame([], $policy->asked);
+        }
+    }
+
     // ─── the fake server ──────────────────────────────────────────────
 
     private function client(?RetryPolicyInterface $policy = null): SftpClient
