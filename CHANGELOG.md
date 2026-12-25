@@ -80,7 +80,8 @@
     `RetryClassifier`'s fragments, so the call fails at once; the
     fragment list itself is unchanged. `resumeUpload()` still keeps its
     `.resume` partial after a failure, and a later call only repeats the
-    rename.
+    rename. A session that drops at that rename is not a refusal: it is
+    still retried (#55).
   - The extra requests (a stat, two renames, an unlink) happen only when
     the first rename fails: a new destination costs nothing extra. The
     destination is missing for the moment between the two renames but
@@ -252,11 +253,15 @@
   - `getFileList()` throws `ConnectionException` on a session that
     dropped before or during the call. It used to return a partial list,
     or to say that the directory does not exist. It is not retried.
-  - `download()`, `downloadStream()` and `resumeDownload()` reconnect
-    when the session dropped before the call; they used to fail with
-    "Remote file does not exist". With file-size verification on,
-    `upload()` and `resumeUpload()` reconnect when it dropped before
-    their size check, which used to report a size mismatch.
+  - `download()`, `downloadStream()`, `resumeDownload()` and
+    `scpDownload()` (#55) reconnect when the session dropped before the
+    call; they used to fail with "Remote file does not exist". With
+    file-size verification on, `upload()` and `resumeUpload()` reconnect
+    when it dropped before their size check, which used to report a size
+    mismatch. Where the policy gives up (`NoRetryPolicy`, a server that
+    stays away), these calls now throw `ConnectionException`; 1.0.2 threw
+    `TransferException`. A drop inside a file is still a
+    `TransferException` with `NoRetryPolicy`, as in 1.0.2.
   - `removeDirectoryTree()` is still never retried. A session that drops
     while it lists or classifies an entry is now a
     `ConnectionException`; it used to be a `RemoteFilesystemException`,
@@ -266,6 +271,35 @@
   - An entry that a live server cannot stat is still `Other` and still
     in `skipped`. Without a drop, the cost is one more stat per listed
     directory and one fewer per downloaded file.
+
+* `uploadDirectory()` no longer takes a dead session for "the file is not
+  there". ext-ssh2 answers a stat with the same `false` for both, so after
+  a drop `ConflictPolicy::Skip` and `Fail` took the existing files for
+  missing and sent them. The client now asks whether the session is alive,
+  reconnects and asks again, for the conflict check and for each directory
+  it creates (#55).
+  - Who sees a change: anyone whose session drops before or during
+    `uploadDirectory()`. 1.0.2 took existing files for missing too: with
+    atomic uploads (the default) their upload then failed at the rename,
+    and with atomic uploads off they were overwritten. After a reconnect
+    1.0.2 failed with `unable to create remote directory` at the next
+    subdirectory, and a `$remoteDir` that was not there yet was not created
+    when the session had dropped before the call.
+  - Where the policy gives up (`NoRetryPolicy`, a server that stays away),
+    the call throws `ConnectionException`. With `bestEffort` it returns and
+    has the entries in `failures`, except when the session was lost while
+    `$remoteDir` itself was checked or created: that still throws. After a
+    failed reconnect the remaining entries fail at once and do not wait for
+    the policy again.
+  - The exception class changes where nothing retries. 1.0.2 threw
+    `TransferException` when the session had dropped before a call that met
+    a file first, at a conflict check or at the `mkdir` of `$remoteDir`,
+    and `RemoteFilesystemException` when it met a directory first or at a
+    subdirectory's stat. All of these are `ConnectionException` now, and so
+    is a drop at the final rename of `upload()`, `uploadStream()` and
+    `resumeUpload()`, which was a `TransferException`.
+  - The cost is one more request for each file that is not there yet under
+    `Skip` and `Fail`, and for each directory that is created.
 
 ### Testing & CI
 
