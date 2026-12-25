@@ -9,7 +9,12 @@ namespace IDCT\Networking\Ssh\Directory;
  * {@see \IDCT\Networking\Ssh\SftpClient::downloadDirectory()}.
  *
  * `skipped` lists absolute REMOTE paths that were intentionally not
- * transferred — currently only symlinks (skip-by-default in 1.1).
+ * transferred: symlinks, files kept back by {@see ConflictPolicy::Skip}
+ * because the local file exists, and entries that are neither a file nor
+ * a directory or that a live server cannot stat ({@see EntryType::Other}).
+ *
+ * An entry lost to a dropped SSH session is never in `skipped`: it is in
+ * `failures` (best-effort mode), or the call throws.
  */
 final readonly class DownloadResult
 {

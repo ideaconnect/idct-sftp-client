@@ -453,6 +453,7 @@ final class StreamingAndProgressTest extends TestCase
     public function testDownloadStreamMissingRemoteThrows(): void
     {
         $client = $this->newConnectedClient();
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpStat')->willReturn(false);
         $sink = fopen('php://memory', 'r+b');
         self::assertNotFalse($sink);

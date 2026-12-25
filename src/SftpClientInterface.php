@@ -244,7 +244,8 @@ interface SftpClientInterface
 
     /**
      * Install a retry policy used to wrap connect / upload / download /
-     * scpUpload / scpDownload. Default is
+     * scpUpload / scpDownload, and the remote reads of
+     * {@see downloadDirectory()} and {@see walk()}. Default is
      * {@see ExponentialBackoffRetryPolicy} with sensible defaults; pass
      * {@see NoRetryPolicy} to opt out of automatic retries entirely.
      */
@@ -443,8 +444,13 @@ interface SftpClientInterface
     public function rename(string $remoteFilePath, string $newRemoteFilePath): self;
 
     /**
+     * Names in a remote directory. Not retried: a session that drops
+     * before the list is complete raises, it never shortens the list.
+     *
      * @return list<string>
-     * @throws RemoteFilesystemException
+     * @throws RemoteFilesystemException the directory does not exist or cannot be read
+     * @throws ConnectionException the session dropped, or the server did not report the login
+     *     directory a relative path needs
      */
     public function getFileList(string $remotePath, bool $includeDotEntries = false): array;
 
@@ -525,6 +531,10 @@ interface SftpClientInterface
      * all use `<prefix><localDir>`. An absolute one is used as given, and
      * an empty one is refused.
      *
+     * The listings and stats between the files are retried like the files
+     * themselves, so a session that drops there is revived and the
+     * download goes on.
+     *
      * @param ConflictPolicy $onConflict What to do when the local
      *        destination already has a file: `Overwrite` (default),
      *        `Skip` (recorded in {@see DownloadResult::$skipped}), or
@@ -537,6 +547,8 @@ interface SftpClientInterface
      * @throws ConfigurationException invalid remote path, empty or unwritable local dir, or `Fail`-policy conflict
      * @throws TransferException per-file failure (when `$bestEffort` is false)
      * @throws RemoteFilesystemException remote stat / readdir failed
+     * @throws ConnectionException the session dropped and the retry policy did not bring it back
+     *     (with `$bestEffort`: only while `$remoteDir` itself was listed)
      */
     public function downloadDirectory(
         string $remoteDir,
@@ -553,13 +565,19 @@ interface SftpClientInterface
      * on a leaf surfaces with the offending path, rather than after the
      * whole tree has been partially demolished.
      *
+     * Never retried: a session that drops ends the call.
+     *
      * @throws RemoteFilesystemException unlink or rmdir refused
+     * @throws ConnectionException the session dropped while an entry was listed or classified
      */
     public function removeDirectoryTree(string $remoteDir): self;
 
     /**
      * Recursively yield every entry under `$remoteDir`, post-order
      * (children before their parent).
+     *
+     * Each remote read is retried on its own, so a session that drops
+     * between two entries is revived and the walk goes on.
      *
      * @param SymlinkPolicy $symlinks Symlink handling. `Skip` (default)
      *        yields each symlink as a {@see EntryType::Symlink} entry
@@ -574,6 +592,8 @@ interface SftpClientInterface
      *
      * @return iterable<RemoteEntry>
      * @throws RemoteFilesystemException
+     * @throws ConnectionException no session, or (while iterating) the session dropped and the
+     *     retry policy did not bring it back
      */
     public function walk(string $remoteDir, SymlinkPolicy $symlinks = SymlinkPolicy::Skip): iterable;
 }

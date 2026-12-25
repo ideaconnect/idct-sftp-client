@@ -229,6 +229,44 @@
     empty remote file: a local file that held data is now emptied, where
     the call used to leave it.
 
+* `downloadDirectory()` and `walk()` no longer lose entries when the SSH
+  session drops (#56). ext-ssh2 returns the same `false` for a refused
+  request and for a dead session, and the directory operations took
+  every `false` for the server's answer. A drop between two entries
+  sent everything that was left to `DownloadResult::$skipped`, or made
+  `walk()` yield it as `EntryType::Other`; a drop inside a listing cut
+  the list short. The call then returned normally.
+  - Who sees a change: callers of `downloadDirectory()` or `walk()` with
+    the default retry policy (or any policy that retries) whose session
+    drops between two entries, inside a listing or before the call. The
+    client now reconnects and goes on, and the whole tree arrives. Such
+    a call used to return normally with entries missing, skipped or
+    typed `Other` (or files without a size), or to throw, depending on
+    where the drop fell.
+  - When the policy gives up (`NoRetryPolicy`, a server that stays
+    away), both throw `ConnectionException`. `downloadDirectory()` with
+    `bestEffort` returns instead and has the entries it could not reach
+    in `failures`; only a failed listing of `$remoteDir` itself still
+    throws. After a failed reconnect the remaining entries fail at once
+    and do not wait for the policy again.
+  - `getFileList()` throws `ConnectionException` on a session that
+    dropped before or during the call. It used to return a partial list,
+    or to say that the directory does not exist. It is not retried.
+  - `download()`, `downloadStream()` and `resumeDownload()` reconnect
+    when the session dropped before the call; they used to fail with
+    "Remote file does not exist". With file-size verification on,
+    `upload()` and `resumeUpload()` reconnect when it dropped before
+    their size check, which used to report a size mismatch.
+  - `removeDirectoryTree()` is still never retried. A session that drops
+    while it lists or classifies an entry is now a
+    `ConnectionException`; it used to be a `RemoteFilesystemException`,
+    which a drop that first shows in an unlink or rmdir still is.
+  - `DownloadResult::$bytesTransferred` adds up the sizes of the local
+    files and no longer misses the last file before a drop.
+  - An entry that a live server cannot stat is still `Other` and still
+    in `skipped`. Without a drop, the cost is one more stat per listed
+    directory and one fewer per downloaded file.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`
@@ -259,6 +297,9 @@
   `/config`). Neither server's login directory is `/` any more, and a
   new `readme.feature` scenario writes, reads, stats, checks and lists a
   file under a relative name on both.
+
+* Functional suite: `fault-injection.feature` downloads a directory on a
+  session that toxiproxy reset before the call (#56).
 
 * Functional CI legs pull the fixture images before starting them, one
   image at a time with up to four attempts 10, 30 and 60 s apart

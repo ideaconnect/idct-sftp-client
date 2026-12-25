@@ -30,9 +30,11 @@ enum EntryType
 
     /**
      * Catch-all for entry types we don't recognise (socket / FIFO /
-     * block / character device) or when the server's stat failed and
-     * we couldn't classify the entry at all. Walk still yields these
-     * so iteration doesn't silently drop them.
+     * block / character device) or when a live server could not stat the
+     * entry, so we couldn't classify it at all. Walk still yields these
+     * so iteration doesn't silently drop them. A stat that failed because
+     * the SSH session dropped raises
+     * {@see \IDCT\Networking\Ssh\Exception\ConnectionException} instead.
      */
     case Other;
 }

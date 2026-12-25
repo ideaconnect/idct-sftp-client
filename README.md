@@ -523,6 +523,13 @@ mode). Per-file transfers reuse the existing `upload()` / `download()`
 so atomic writes, retries, file-size verification, and progress all
 apply on a per-file basis.
 
+`downloadDirectory()` and `walk()` also retry their own remote reads
+(listings, entry types, sizes), so an SSH session that drops between two
+entries or inside a listing is revived and the tree still arrives whole.
+When the retry policy gives up they throw `ConnectionException`; a
+best-effort download records the entries it could not reach in
+`failures`, never in `skipped`.
+
 `SymlinkPolicy::Follow` is supported on the upload side with inode-set
 cycle detection (`(dev, ino)` tracking). On the download side, remote
 symlink-follow is documented as a deferred feature — the entry is
@@ -531,15 +538,19 @@ recorded in `skipped` with a notice log line.
 > **Verified by Behat:**
 > [`directory-ops.feature`](tests/functional/features/directory-ops.feature)
 > (nested round-trip + tree removal),
+> [`fault-injection.feature`](tests/functional/features/fault-injection.feature)
+> (`downloadDirectory()` on a session that dropped),
 > [`readme.feature → walk() yields nested entries in post-order`](tests/functional/features/readme.feature).
 > **Unit tests:** [`DirectoryOperationsTest`](tests/unit/DirectoryOperationsTest.php),
-> [`Directory/DirectoryPolicyTest`](tests/unit/Directory/DirectoryPolicyTest.php) (ConflictPolicy / SymlinkPolicy / best-effort).
+> [`Directory/DirectoryPolicyTest`](tests/unit/Directory/DirectoryPolicyTest.php) (ConflictPolicy / SymlinkPolicy / best-effort),
+> [`DeadSessionTest`](tests/unit/DeadSessionTest.php) (a session that drops between two entries).
 > **Runnable:** [`examples/05-upload-directory.php`](examples/05-upload-directory.php),
 > [`examples/06-walk-and-cleanup.php`](examples/06-walk-and-cleanup.php).
 
 ## Retry policy
 
-Every transfer is wrapped in a `RetryPolicyInterface`. The default is
+Every transfer, and every remote read of `downloadDirectory()` and
+`walk()`, is wrapped in a `RetryPolicyInterface`. The default is
 `ExponentialBackoffRetryPolicy` (5 retries, 200 ms base, 30 s cap, ±30%
 jitter). Swap or disable per-client:
 

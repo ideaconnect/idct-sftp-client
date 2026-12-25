@@ -27,14 +27,37 @@ final class FakeSftpStreamWrapper
     /** @var array<string, bool> Map of URIs whose stream_write should always return false. */
     public static array $writeFailures = [];
 
+    /**
+     * SFTP handles (the URI's host) whose session is dead: every stat,
+     * opendir, readdir, open, read and write on them fails.
+     *
+     * @var array<int|string, bool>
+     */
+    public static array $deadHandles = [];
+
+    /**
+     * Runs before each `lstat`, `stat`, `opendir`, `readdir`, `open` and
+     * `read`, with that name and the URI. A test ends the session from it
+     * (see {@see $deadHandles}) at the call it picks; that call then fails
+     * already.
+     *
+     * @var (\Closure(string, string): void)|null
+     */
+    public static ?\Closure $beforeCall = null;
+
     /** @var resource|null */
     public $context = null;
 
     /** @var resource|false */
     private mixed $handle = false;
 
-    /** @var resource|false */
-    private mixed $dirHandle = false;
+    /**
+     * Names the open directory has yet to report, sorted: the order
+     * readdir() gives on disk differs between filesystems.
+     *
+     * @var list<string>|null
+     */
+    private ?array $dirNames = null;
 
     private string $openedUri = '';
 
@@ -45,11 +68,28 @@ final class FakeSftpStreamWrapper
         self::$statFailures = [];
         self::$readFailures = [];
         self::$writeFailures = [];
+        self::$deadHandles = [];
+        self::$beforeCall = null;
+    }
+
+    /** Whether the session behind the URI's SFTP handle is dead. */
+    public static function isDead(string $uri): bool
+    {
+        return isset(self::$deadHandles[(string) parse_url($uri, PHP_URL_HOST)]);
+    }
+
+    private static function fails(string $call, string $uri): bool
+    {
+        if (self::$beforeCall !== null) {
+            (self::$beforeCall)($call, $uri);
+        }
+
+        return self::isDead($uri);
     }
 
     public function stream_open(string $path, string $mode, int $options, ?string &$opened_path): bool
     {
-        if (isset(self::$openFailures[$path])) {
+        if (self::fails('open', $path) || isset(self::$openFailures[$path])) {
             return false;
         }
 
@@ -66,7 +106,7 @@ final class FakeSftpStreamWrapper
         if ($this->handle === false) {
             return false;
         }
-        if (isset(self::$readFailures[$this->openedUri])) {
+        if (self::fails('read', $this->openedUri) || isset(self::$readFailures[$this->openedUri])) {
             return false;
         }
 
@@ -78,7 +118,7 @@ final class FakeSftpStreamWrapper
         if ($this->handle === false) {
             return 0;
         }
-        if (isset(self::$writeFailures[$this->openedUri])) {
+        if (self::isDead($this->openedUri) || isset(self::$writeFailures[$this->openedUri])) {
             // Returning 0 (less than $data length) signals "no progress" to
             // stream_copy_to_stream and aborts the copy with false.
             return 0;
@@ -137,7 +177,8 @@ final class FakeSftpStreamWrapper
      */
     public function url_stat(string $path, int $flags): array|false
     {
-        if (isset(self::$statFailures[$path])) {
+        $isLstat = ($flags & STREAM_URL_STAT_LINK) === STREAM_URL_STAT_LINK;
+        if (self::fails($isLstat ? 'lstat' : 'stat', $path) || isset(self::$statFailures[$path])) {
             return false;
         }
 
@@ -149,14 +190,12 @@ final class FakeSftpStreamWrapper
             return false;
         }
 
-        return ($flags & STREAM_URL_STAT_LINK) === STREAM_URL_STAT_LINK
-            ? lstat($local)
-            : stat($local);
+        return $isLstat ? lstat($local) : stat($local);
     }
 
     public function dir_opendir(string $path, int $options): bool
     {
-        if (isset(self::$openFailures[$path])) {
+        if (self::fails('opendir', $path) || isset(self::$openFailures[$path])) {
             return false;
         }
 
@@ -165,29 +204,31 @@ final class FakeSftpStreamWrapper
             return false;
         }
 
-        $this->dirHandle = opendir($local);
+        $names = scandir($local);
+        if ($names === false) {
+            return false;
+        }
+        $this->openedUri = $path;
+        $this->dirNames = $names;
 
-        return $this->dirHandle !== false;
+        return true;
     }
 
     public function dir_readdir(): string|false
     {
-        if ($this->dirHandle === false) {
+        if ($this->dirNames === null || self::fails('readdir', $this->openedUri)) {
             return false;
         }
 
-        return readdir($this->dirHandle);
+        return array_shift($this->dirNames) ?? false;
     }
 
     public function dir_closedir(): bool
     {
-        if ($this->dirHandle === false) {
-            return false;
-        }
-        closedir($this->dirHandle);
-        $this->dirHandle = false;
+        $wasOpen = $this->dirNames !== null;
+        $this->dirNames = null;
 
-        return true;
+        return $wasOpen;
     }
 
     private function toLocal(string $uri): string
