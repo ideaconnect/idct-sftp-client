@@ -27,9 +27,12 @@ final class FakeSftpStreamWrapper
     /** @var array<string, bool> Map of URIs whose stream_write should always return false. */
     public static array $writeFailures = [];
 
+    /** @var array<string, bool> Map of URIs whose open stream answers no fstat, as a server that refuses it. */
+    public static array $fstatFailures = [];
+
     /**
      * SFTP handles (the URI's host) whose session is dead: every stat,
-     * opendir, readdir, open, read and write on them fails.
+     * fstat, opendir, readdir, open, read and write on them fails.
      *
      * @var array<int|string, bool>
      */
@@ -39,7 +42,7 @@ final class FakeSftpStreamWrapper
      * Runs before each `lstat`, `stat`, `opendir`, `readdir`, `open` and
      * `read`, with that name and the URI. A test ends the session from it
      * (see {@see $deadHandles}) at the call it picks; that call then fails
-     * already.
+     * already. It runs before an open stream's `fstat` as well.
      *
      * @var (\Closure(string, string): void)|null
      */
@@ -68,6 +71,7 @@ final class FakeSftpStreamWrapper
         self::$statFailures = [];
         self::$readFailures = [];
         self::$writeFailures = [];
+        self::$fstatFailures = [];
         self::$deadHandles = [];
         self::$beforeCall = null;
     }
@@ -166,6 +170,9 @@ final class FakeSftpStreamWrapper
     public function stream_stat(): array|false
     {
         if ($this->handle === false) {
+            return false;
+        }
+        if (self::fails('fstat', $this->openedUri) || isset(self::$fstatFailures[$this->openedUri])) {
             return false;
         }
 
