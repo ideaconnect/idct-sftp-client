@@ -372,7 +372,10 @@ Behaviour:
 - `resumeDownload` appends to the local file; if the local size and the
   offset both equal the remote size, it's a clean no-op. An explicit
   `offset:` needs a local file of at least that size, and the file is cut
-  back to the offset before the copy.
+  back to the offset before the copy. With a
+  [remote hasher](#checksum-verification) the no-op compares the digests
+  first: a file that differs throws on every call until `offset: 0`
+  downloads it again.
 
 > **Verified by Behat:**
 > [`atomic-and-resume.feature`](tests/functional/features/atomic-and-resume.feature)
@@ -641,8 +644,13 @@ $client->setRemoteHasher(new RedownloadRemoteHasher('sha256'));
 $client->upload('/local/critical.bin', '/remote/critical.bin');
 ```
 
+`resumeDownload()` also compares a file that is already complete. That is
+one hash per call; with `RedownloadRemoteHasher` it is a full download
+into a temporary file.
+
 > **Verified by Behat:**
 > [`readme.feature → RedownloadRemoteHasher passes on a clean round-trip`](tests/functional/features/readme.feature),
+> [`readme.feature → Resuming a finished download with a RedownloadRemoteHasher compares it with the remote file`](tests/functional/features/readme.feature),
 > [`needs-shell.feature → ShellSumRemoteHasher verifies a clean round-trip using sha256sum`](tests/functional/features/needs-shell.feature)
 > (runs against the OpenSSH fixture only — see Operations note).
 > **Unit tests:** [`Checksum/RemoteHasherTest`](tests/unit/Checksum/RemoteHasherTest.php).

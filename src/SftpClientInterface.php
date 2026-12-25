@@ -261,8 +261,9 @@ interface SftpClientInterface
 
     /**
      * Install an opt-in server-side checksum verifier. When set, every
-     * successful {@see upload()}, {@see resumeUpload()}, and
-     * {@see download()} computes both ends' digests and throws
+     * successful {@see upload()}, {@see resumeUpload()},
+     * {@see download()}, and {@see resumeDownload()} (a file that is
+     * already complete included) computes both ends' digests and throws
      * {@see TransferException} on mismatch. Pass `null` to disable
      * (the default). Stream-based transfers
      * ({@see uploadStream()} / {@see downloadStream()}) are NOT
@@ -329,7 +330,10 @@ interface SftpClientInterface
      *
      * No-op (and returns successfully) when the offset and the local size
      * both match the remote size — safe to call after a previous successful
-     * resume.
+     * resume. With a remote hasher (see {@see setRemoteHasher()}) the no-op
+     * compares the digests first and throws on a mismatch. The file stays,
+     * so every further call throws too, until `$offset` 0 downloads it
+     * again.
      *
      * @throws TransferException stream copy / open / seek failed, or a longer local file could not be truncated
      * @throws ConfigurationException negative offset, or offset beyond the remote file or beyond the local file
