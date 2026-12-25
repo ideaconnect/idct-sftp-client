@@ -40,3 +40,16 @@ Feature: Behaviour under controlled network faults
     And I have a local file "second.txt" containing "after-the-blip"
     When I upload "second.txt" to "/data/second.txt"
     Then the remote file "/data/second.txt" contains "after-the-blip"
+
+  Scenario: downloadDirectory reconnects when the session dropped before the call
+    Given I have a local directory "blip-tree" with files:
+      | path      | contents |
+      | a.txt     | aaa      |
+      | sub/b.txt | bb       |
+    When I uploadDirectory "blip-tree" to "/data/blip-tree"
+    Given the "sftp-fault" proxy is disabled
+    And the "sftp-fault" proxy is enabled
+    When I downloadDirectory "/data/blip-tree" to "blip-back"
+    Then no error is reported
+    And the local file "blip-back/a.txt" contains "aaa"
+    And the local file "blip-back/sub/b.txt" contains "bb"
