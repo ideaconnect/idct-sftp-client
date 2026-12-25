@@ -261,6 +261,8 @@ final class LocalPrefixTest extends TestCase
         $result = $client->downloadDirectory('/remote/tree', 'tree');
 
         self::assertSame(2, $result->filesTransferred);
+        // The sizes of the files under the prefix, where they landed.
+        self::assertSame(5, $result->bytesTransferred);
         self::assertSame([], $result->failures);
         self::assertSame('aaa', file_get_contents($this->prefix . 'tree/a.txt'));
         self::assertSame('bb', file_get_contents($this->prefix . 'tree/sub/b.txt'));

@@ -1661,9 +1661,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private function doScpDownload(string $remoteFilePath, ?string $localFileName): true
     {
         $session = $this->requireSession();
-        $sftp = $this->requireSftp();
 
-        if ($this->ssh2->sftpStat($sftp, $remoteFilePath) === false) {
+        if ($this->statRemote($remoteFilePath) === false) {
             throw new TransferException('Remote file does not exist or no permissions to read: ' . $remoteFilePath);
         }
 

@@ -16,6 +16,7 @@ use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\SshException;
+use IDCT\Networking\Ssh\Exception\TransferException;
 use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
@@ -61,7 +62,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(ConnectionException::class)]
 #[UsesClass(RemoteFilesystemException::class)]
 #[UsesClass(SshException::class)]
-#[UsesClass(\IDCT\Networking\Ssh\Exception\TransferException::class)]
+#[UsesClass(TransferException::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Path\PathValidator::class)]
 final class DeadSessionTest extends TestCase
 {
@@ -152,6 +153,11 @@ final class DeadSessionTest extends TestCase
         $this->ssh2->method('sftpRmdir')->willReturnCallback(
             fn(object $h, string $p): bool => $this->answers($h, 'sftpRmdir', $p)
                 && @rmdir($this->fixture->rootDir . $p),
+        );
+        // SCP runs on the SSH session, which carries the id of its SFTP handle.
+        $this->ssh2->method('scpRecv')->willReturnCallback(
+            fn(object $session, string $from, string $to): bool => $this->answers($session, 'scpRecv', $from)
+                && copy($this->fixture->rootDir . $from, $to),
         );
     }
 
@@ -653,6 +659,43 @@ final class DeadSessionTest extends TestCase
 
         $this->expectException(ConnectionException::class);
         $client->removeDirectoryTree('/tree');
+    }
+
+    public function testDownloadDirectoryBestEffortThrowsWhenTheSessionDroppedBeforeTheCallWithoutARetry(): void
+    {
+        $this->plantTree();
+        $client = $this->client(new NoRetryPolicy());
+        $this->dropSession();
+
+        $this->expectException(ConnectionException::class);
+        $client->downloadDirectory('/tree', $this->local(), bestEffort: true);
+    }
+
+    public function testScpDownloadReconnectsWhenTheSessionDroppedBeforeTheCall(): void
+    {
+        $this->fixture->writeRemote('/x.txt', 'payload');
+        $client = $this->client();
+        $this->dropSession();
+
+        $client->scpDownload('/x.txt', $this->fixture->rootDir . '/got.txt');
+
+        self::assertSame('payload', $this->fixture->readRemote('/got.txt'));
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testScpDownloadOfAMissingFileOnALiveSessionIsNotAConnectionProblem(): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+
+        try {
+            $client->scpDownload('/missing', $this->fixture->rootDir . '/got.txt');
+            self::fail('expected TransferException');
+        } catch (TransferException $e) {
+            self::assertStringContainsString('does not exist', $e->getMessage());
+            self::assertSame(1, $this->sessions);
+            self::assertSame([], $policy->asked);
+        }
     }
 
     // ─── uploadDirectory(): files that are on the server already ──────
