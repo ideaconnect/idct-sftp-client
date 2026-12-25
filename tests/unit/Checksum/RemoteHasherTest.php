@@ -540,6 +540,7 @@ final class RemoteHasherTest extends TestCase
         $client->resumeDownload('/source.bin', 'local.bin');
 
         self::assertSame(1, $hasher->calls);
+        self::assertSame(0, $this->remoteOpens);
     }
 
     // ─── helpers ────────────────────────────────────────────────────
