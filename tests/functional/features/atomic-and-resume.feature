@@ -86,3 +86,12 @@ Feature: Atomic uploads and resume semantics
     When I resume upload of "explicit.bin" to "/data/explicit.bin" with explicit offset 4
     Then the remote file "/data/explicit.bin" contains "AAAABBBBCCCCDDDD"
     And no remote partial file is left behind in "/data"
+
+  Scenario: Resume download with an explicit byte offset cuts the local file back to it
+    # The local file is longer than the offset: the caller does not trust
+    # what follows byte 4 and has it downloaded again.
+    Given I have a local file "redo-tail.bin" containing "AAAAXXXX"
+    And the remote file "/data/redo-tail.bin" already contains "AAAABBBBCCCC"
+    When I resume download of "/data/redo-tail.bin" to "redo-tail.bin" with explicit offset 4
+    Then no error is reported
+    And the local file "redo-tail.bin" contains "AAAABBBBCCCC"

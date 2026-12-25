@@ -354,6 +354,10 @@ $client->resumeUpload('/local/giant.iso', '/remote/giant.iso', offset: 1_500_000
 
 // Downloads mirror it.
 $client->resumeDownload('/remote/giant.iso', '/local/giant.iso');
+
+// With an explicit offset the local file must reach it. A longer file is
+// cut back to the offset first.
+$client->resumeDownload('/remote/giant.iso', '/local/giant.iso', offset: 1_500_000);
 ```
 
 Behaviour:
@@ -364,15 +368,18 @@ Behaviour:
   On success the partial is renamed onto the final path. **On failure
   the partial is preserved** so the next call can pick up where this
   one left off — opposite of atomic upload, which unlinks the partial.
-- `resumeDownload` appends to the local file; if the local already
-  equals the remote size, it's a clean no-op.
+- `resumeDownload` appends to the local file; if the local size and the
+  offset both equal the remote size, it's a clean no-op. An explicit
+  `offset:` needs a local file of at least that size, and the file is cut
+  back to the offset before the copy.
 
 > **Verified by Behat:**
 > [`atomic-and-resume.feature`](tests/functional/features/atomic-and-resume.feature)
-> (atomic round-trip, **replacing an existing file with `upload()` / `uploadStream()` / `resumeUpload()`**, **an upload onto a directory leaves it alone**, resume from server-side partial, resume download into a partial local, noop when already complete, **resume upload with explicit `offset:` arg**),
+> (atomic round-trip, **replacing an existing file with `upload()` / `uploadStream()` / `resumeUpload()`**, **an upload onto a directory leaves it alone**, resume from server-side partial, resume download into a partial local, noop when already complete, **resume upload with explicit `offset:` arg**, **resume download with explicit `offset:` onto a longer local file**),
 > [`directory-policies.feature → uploadDirectory with onConflict=Overwrite replaces pre-existing remote files`](tests/functional/features/directory-policies.feature),
 > [`readme.feature → disableAtomicUploads writes the destination directly (no partial)`](tests/functional/features/readme.feature).
 > **Unit tests:** [`AtomicUploadAndResumeTest`](tests/unit/AtomicUploadAndResumeTest.php),
+> [`ResumeDownloadOffsetTest`](tests/unit/ResumeDownloadOffsetTest.php),
 > [`AtomicReplaceTest`](tests/unit/AtomicReplaceTest.php).
 > **Runnable:** [`examples/03-resume-upload.php`](examples/03-resume-upload.php).
 

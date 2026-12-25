@@ -1352,9 +1352,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /**
      * The resume-download body, wrapped by {@see resumeDownload()} in the
      * retry loop. Auto-detects the local file size when `$offset` is null,
-     * seeks the remote stream to that offset, and appends to the local
-     * file. No-ops cleanly when the local size already equals the remote
-     * size.
+     * seeks the remote stream to that offset, cuts a longer local file back
+     * to it and appends from there. No-ops cleanly when the offset and the
+     * local size both equal the remote size.
      */
     private function doResumeDownload(
         string $remoteFilePath,
@@ -1370,10 +1370,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             throw new TransferException('Remote file does not exist or no permissions to read: ' . $remoteFilePath);
         }
 
-        if ($offset === null) {
-            clearstatcache(true, $savePath);
-            $offset = is_file($savePath) ? (int) filesize($savePath) : 0;
-        }
+        // Read for explicit offsets too: a longer file has to be cut and a
+        // shorter one refused, and a stale stat cache would hide either.
+        clearstatcache(true, $savePath);
+        $localSize = is_file($savePath) ? (int) filesize($savePath) : 0;
+        $offset ??= $localSize;
         if ($offset < 0) {
             throw new ConfigurationException(\sprintf('Resume offset must be >= 0; got %d.', $offset));
         }
@@ -1385,6 +1386,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 $remoteFilePath,
             ));
         }
+        if ($offset > $localSize) {
+            throw new ConfigurationException(\sprintf(
+                'Resume offset %d exceeds local file size %d for %s.',
+                $offset,
+                $localSize,
+                $savePath,
+            ));
+        }
 
         $this->log('debug', 'SFTP resume download start', [
             'remote' => $remoteFilePath,
@@ -1394,7 +1403,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ]);
         $started = microtime(true);
 
-        if ($offset === $remoteSize) {
+        if ($offset === $remoteSize && $localSize === $remoteSize) {
             // Already complete on disk. Skip the I/O so the resume call is a
             // safe no-op when callers retry after a previous success. Fire
             // started + completed so listeners still see a clean lifecycle.
@@ -1429,6 +1438,17 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
 
                 try {
+                    // 'ab' writes at the end of the file, so a longer one is
+                    // cut back to the offset first. The `@` drops the warning
+                    // for a stream that cannot be truncated: the false return
+                    // becomes the exception, which is not retryable.
+                    if ($offset > 0 && $localSize > $offset && ! @ftruncate($localStream, $offset)) {
+                        throw new TransferException(\sprintf(
+                            'Could not truncate the local file to resume offset %d: %s',
+                            $offset,
+                            $savePath,
+                        ));
+                    }
                     StreamCopier::copy(
                         $remoteStream,
                         $localStream,

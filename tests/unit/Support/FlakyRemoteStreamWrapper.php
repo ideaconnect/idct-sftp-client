@@ -116,6 +116,16 @@ final class FlakyRemoteStreamWrapper
         return $this->handle === false || feof($this->handle);
     }
 
+    public function stream_seek(int $offset, int $whence = \SEEK_SET): bool
+    {
+        return $this->handle !== false && fseek($this->handle, $offset, $whence) === 0;
+    }
+
+    public function stream_tell(): int
+    {
+        return $this->handle === false ? 0 : (int) ftell($this->handle);
+    }
+
     public function stream_close(): void
     {
         if ($this->handle !== false) {
