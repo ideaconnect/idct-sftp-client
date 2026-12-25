@@ -36,6 +36,13 @@ final class FakeSftpStreamWrapper
     public static array $deadHandles = [];
 
     /**
+     * Whether an open creates the missing parent directories of its path.
+     * No server does: a test that must see a directory left uncreated sets
+     * this to false.
+     */
+    public static bool $createsParents = true;
+
+    /**
      * Runs before each `lstat`, `stat`, `opendir`, `readdir`, `open` and
      * `read`, with that name and the URI. A test ends the session from it
      * (see {@see $deadHandles}) at the call it picks; that call then fails
@@ -70,6 +77,7 @@ final class FakeSftpStreamWrapper
         self::$writeFailures = [];
         self::$deadHandles = [];
         self::$beforeCall = null;
+        self::$createsParents = true;
     }
 
     /** Whether the session behind the URI's SFTP handle is dead. */
@@ -95,7 +103,9 @@ final class FakeSftpStreamWrapper
 
         $this->openedUri = $path;
         $local = $this->toLocal($path);
-        $this->ensureParent($local);
+        if (self::$createsParents) {
+            $this->ensureParent($local);
+        }
         $this->handle = @fopen($local, $mode);
 
         return $this->handle !== false;

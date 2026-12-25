@@ -2086,8 +2086,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 // try so that a rejected path becomes this file's own
                 // failure, not an abort of the whole call.
                 $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
+                // statRemote(): a dead session must never read as "no such
+                // file", or upload() overwrites what Skip and Fail keep.
                 if ($onConflict !== ConflictPolicy::Overwrite
-                    && $this->ssh2->sftpStat($sftp, $prefixedPath) !== false) {
+                    && $this->retryRead('uploadDirectory', fn(): array|false => $this->statRemote($prefixedPath)) !== false) {
                     if ($onConflict === ConflictPolicy::Skip) {
                         $skipped[] = $localPath;
                         $this->log('debug', 'SFTP upload directory skipped existing', [
