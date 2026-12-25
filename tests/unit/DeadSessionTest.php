@@ -308,11 +308,26 @@ final class DeadSessionTest extends TestCase
         $moveAway = fn(): bool => rename($this->local() . '/only.txt', $this->fixture->rootDir . '/moved.txt');
 
         $result = $this->client()
-            ->downloadDirectory('/tree', $this->local(), $this->onFirstCompleted($moveAway), bestEffort: true);
+            ->downloadDirectory('/tree', $this->local(), $this->onFirst('completed', $moveAway), bestEffort: true);
 
         self::assertSame(1, $result->filesTransferred);
         self::assertSame([], $result->failures);
         self::assertSame('payload', $this->fixture->readRemote('/moved.txt'));
+    }
+
+    public function testBytesTransferredIsNotASizePhpCachedDuringTheCopy(): void
+    {
+        $this->fixture->writeRemote('/tree/only.txt', 'payload');
+        $client = $this->client()->setChunkSize(4);
+        $cached = null;
+        $statTheHalf = function () use (&$cached): void {
+            $cached = filesize($this->local() . '/only.txt');
+        };
+
+        $result = $client->downloadDirectory('/tree', $this->local(), $this->onFirst('progress', $statTheHalf));
+
+        self::assertSame(4, $cached);
+        self::assertSame(7, $result->bytesTransferred);
     }
 
     // ─── a live server that cannot stat an entry ──────────────────────
@@ -587,31 +602,40 @@ final class DeadSessionTest extends TestCase
 
     private function dropAfterFirstFile(bool $serverIsGone = false): ProgressListenerInterface
     {
-        return $this->onFirstCompleted(function () use ($serverIsGone): void {
+        return $this->onFirst('completed', function () use ($serverIsGone): void {
             $this->dropSession();
             $this->serverIsGone = $serverIsGone;
         });
     }
 
-    private function onFirstCompleted(\Closure $then): ProgressListenerInterface
+    /** A listener that runs `$then` at the first `progress` or `completed` event of the call. */
+    private function onFirst(string $event, \Closure $then): ProgressListenerInterface
     {
-        return new class ($then) implements ProgressListenerInterface {
-            public function __construct(private ?\Closure $then) {}
+        return new class ($event, $then) implements ProgressListenerInterface {
+            public function __construct(private readonly string $event, private ?\Closure $then) {}
 
             public function started(string $operation, ?int $totalBytes): void {}
 
-            public function progress(int $bytesDone): void {}
+            public function progress(int $bytesDone): void
+            {
+                $this->run('progress');
+            }
 
             public function completed(int $bytesDone): void
             {
-                $then = $this->then;
-                $this->then = null;
-                if ($then !== null) {
-                    $then();
-                }
+                $this->run('completed');
             }
 
             public function failed(\Throwable $e): void {}
+
+            private function run(string $event): void
+            {
+                $then = $this->then;
+                if ($event === $this->event && $then !== null) {
+                    $this->then = null;
+                    $then();
+                }
+            }
         };
     }
 
