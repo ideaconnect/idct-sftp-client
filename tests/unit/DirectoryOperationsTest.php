@@ -318,6 +318,7 @@ final class DirectoryOperationsTest extends TestCase
         );
 
         $client = $this->newConnectedClientWithFakeFs();
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         /** @var list<RemoteEntry> $entries */
         $entries = iterator_to_array(
             $client->walk('/tree', \IDCT\Networking\Ssh\Directory\SymlinkPolicy::Follow),
@@ -455,6 +456,7 @@ final class DirectoryOperationsTest extends TestCase
         $client = $this->newConnectedClientWithFakeFs(
             sftpStat: fn(): false => false, // both lstat and sftpStat fail
         );
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
 
         \IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper::$statFailures['ssh2.sftp://1/tree/ghost.txt'] = true;
 

@@ -1759,11 +1759,15 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $uri = $this->remoteStreamUri($sftp, $remotePath);
 
         if (@stat($uri) === false) {
+            $this->assertSessionAlive();
+
             throw new RemoteFilesystemException('Remote directory does not exist or no permissions to read: ' . $remotePath);
         }
 
         $handle = @opendir($uri);
         if ($handle === false) {
+            $this->assertSessionAlive();
+
             throw new RemoteFilesystemException('Unable to open remote directory: ' . $remotePath);
         }
 
@@ -1779,6 +1783,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         } finally {
             closedir($handle);
         }
+
+        // readdir() returns false at the end of the directory and on a dead
+        // session alike. A session that still answers after the loop was
+        // alive during it, so the list is complete.
+        $this->statRemote($remotePath);
 
         return $files;
     }
@@ -2171,7 +2180,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * surfaces a {@see RemoteFilesystemException} from the underlying
      * unlink/rmdir, which propagates verbatim so callers can act on it.
      *
+     * Never retried: a session that drops ends the call.
+     *
      * @throws RemoteFilesystemException
+     * @throws ConnectionException the session dropped while an entry was listed or classified
      */
     public function removeDirectoryTree(string $remoteDir): self
     {
@@ -2202,6 +2214,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * cycles back to an ancestor directory is dropped on the second
      * visit rather than re-entered.
      *
+     * Every read goes through {@see retryRead()} on its own, so a session
+     * that drops between two entries is revived and the walk goes on with
+     * the entry it had reached.
+     *
      * @param array<string, true> $visited Inode-set keyed by `dev:ino`.
      *
      * @return \Generator<RemoteEntry>
@@ -2209,17 +2225,16 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private function walkInternal(string $remoteDir, SymlinkPolicy $symlinks, array &$visited): \Generator
     {
         $remoteDir = rtrim($remoteDir, '/');
-        $sftp = $this->requireSftp();
 
-        foreach ($this->getFileList($remoteDir) as $name) {
+        foreach ($this->retryRead('walk', fn(): array => $this->getFileList($remoteDir)) as $name) {
             $path = $remoteDir . '/' . $name;
-            $type = $this->entryType($path);
+            $type = $this->retryRead('walk', fn(): EntryType => $this->entryType($path));
 
             // Symlink + Follow: resolve via sftpStat (follows the link),
             // re-classify by the target's mode bits, descend through the
             // link path when the target is a directory.
             if ($type === EntryType::Symlink && $symlinks === SymlinkPolicy::Follow) {
-                $targetStat = $this->ssh2->sftpStat($sftp, $path);
+                $targetStat = $this->retryRead('walk', fn(): array|false => $this->statRemote($path));
                 if ($targetStat === false || ! isset($targetStat['mode'])) {
                     // Dangling or unreadable target — preserve the symlink
                     // entry so the caller can see what was there.
@@ -2289,11 +2304,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
             $size = null;
             if ($type === EntryType::File) {
-                $size = $this->statSize($path);
+                $size = $this->retryRead('walk', fn(): ?int => $this->statSize($path));
             }
             yield new RemoteEntry($path, $type, $size);
         }
-        unset($sftp); // silence "unused" — requireSftp is the contract check
     }
 
     /**
@@ -2332,6 +2346,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * Recursive worker for downloadDirectory(). Pre-order: create local
      * subdir, then download files within, then recurse into nested dirs.
      *
+     * The listing and each classification go through {@see retryRead()};
+     * the files bring their own retry with {@see download()}.
+     *
      * @param list<string> $skipped
      * @param-out list<string> $skipped
      * @param list<DirectoryFailure> $failures
@@ -2349,13 +2366,24 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         array &$skipped,
         array &$failures,
     ): void {
-        foreach ($this->getFileList($remoteDir) as $name) {
+        $names = $this->retryRead('downloadDirectory', fn(): array => $this->getFileList($remoteDir));
+        foreach ($names as $name) {
             $remotePath = $remoteDir . '/' . $name;
             // $localPath is handed to download() as is (it applies the
             // local prefix); $localTarget is where the entry really lands.
             $localPath = $localDir . '/' . $name;
             $localTarget = $this->prefixedLocal($localPath);
-            $type = $this->entryType($remotePath);
+
+            try {
+                $type = $this->retryRead('downloadDirectory', fn(): EntryType => $this->entryType($remotePath));
+            } catch (\Throwable $e) {
+                if (! $bestEffort) {
+                    throw $e;
+                }
+                $failures[] = new DirectoryFailure($remotePath, $e->getMessage(), $e::class);
+
+                continue;
+            }
 
             // Symlink / device / FIFO entries: skip by default; under
             // Follow we'd need lstat-then-stat dance — for the first
@@ -2423,10 +2451,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
                 $this->download($remotePath, $localPath, $progress);
                 $filesTransferred++;
-                $size = $this->statSize($remotePath);
-                if ($size !== null) {
-                    $bytesTransferred += $size;
-                }
+                // The local size, not another remote stat: a session that
+                // drops here must not turn a file that arrived into a
+                // failure. `@`: a listener may have moved the file away in
+                // completed(), and filesize() warns on a missing file.
+                clearstatcache(true, $localTarget);
+                $bytesTransferred += (int) @filesize($localTarget);
             } catch (\Throwable $e) {
                 if (! $bestEffort) {
                     throw $e;
@@ -2443,10 +2473,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      *  - Directory for `S_IFDIR` entries
      *  - Symlink for `S_IFLNK` (lstat preserves the link mode bits)
      *  - File for `S_IFREG`
-     *  - Other for sockets / FIFOs / devices, or when stat fails entirely
+     *  - Other for sockets / FIFOs / devices, or when a live server cannot
+     *    stat the entry
      *
      * Falls back to a follow-symlink sftpStat if lstat returns false — some
      * libssh2 stream wrappers (older builds) don't expose the link variant.
+     *
+     * @throws ConnectionException both stats failed because the session is dead
      */
     private function entryType(string $remotePath): EntryType
     {
@@ -2459,7 +2492,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             // which always follows symlinks. We'll mis-classify a symlink
             // to a dir as Directory in that case, which is acceptable
             // degradation for ancient libssh2 builds.
-            $sftpStat = $this->ssh2->sftpStat($sftp, $remotePath);
+            $sftpStat = $this->statRemote($remotePath);
             if ($sftpStat === false || ! isset($sftpStat['mode'])) {
                 return EntryType::Other;
             }
@@ -2537,6 +2570,39 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     }
 
     /**
+     * Tells a dead session from a server that answered "no" after a remote
+     * call failed: ext-ssh2 returns the same false for both.
+     *
+     * Asks for the login directory, which every session has. Not
+     * {@see ping()}: it stats `/`, which a healthy server may deny.
+     *
+     * @throws ConnectionException the session is dead, or there is none
+     */
+    private function assertSessionAlive(): void
+    {
+        if ($this->ssh2->sftpRealpath($this->requireSftp(), '.') === false) {
+            throw new ConnectionException('The SSH session dropped: the server no longer answers SFTP requests.');
+        }
+    }
+
+    /**
+     * Stat a remote path (following symlinks) on the current session.
+     * false is always the server's answer, never a dead session.
+     *
+     * @return array<int|string, int>|false
+     * @throws ConnectionException the session is dead, or there is none
+     */
+    private function statRemote(string $remotePath): array|false
+    {
+        $stat = $this->ssh2->sftpStat($this->requireSftp(), $remotePath);
+        if ($stat === false) {
+            $this->assertSessionAlive();
+        }
+
+        return $stat;
+    }
+
+    /**
      * Stream-wrapper URI for a remote path. The `ssh2.sftp://` wrapper
      * always sends an absolute path, while the direct SFTP calls (stat,
      * rename, unlink, mkdir, rmdir) let the server resolve a relative one
@@ -2585,8 +2651,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * - Otherwise ask the policy for the next delay. 0 means "give up";
      *   propagate the most recent exception.
      * - Then ask $mayRetry, when given. false means the operation cannot
-     *   run again (the caller's stream moved and cannot seek back);
-     *   propagate the most recent exception, as when the policy gives up.
+     *   run again (the caller's stream moved and cannot seek back, or a
+     *   read has no session left, see {@see retryRead()}); propagate the
+     *   most recent exception, as when the policy gives up.
      * - Before sleeping, if a session is established but ping() reports it
      *   dead, run a one-shot doConnect() to revive it. If that itself
      *   throws, propagate (the retry policy still bounds total attempts via
@@ -2647,6 +2714,24 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     }
 
     /**
+     * {@see retry()} for one read of a directory operation (a listing, a
+     * classification, a stat).
+     *
+     * Gives up at once when there is no session left: that is the state a
+     * failed reconnect leaves behind, and retry() reconnects only a session
+     * it has. Without this, every remaining entry of a best-effort download
+     * would sleep through the whole policy before it fails.
+     *
+     * @template T
+     * @param \Closure(): T $operation
+     * @return T
+     */
+    private function retryRead(string $opName, \Closure $operation): mixed
+    {
+        return $this->retry($opName, $operation, fn(): bool => $this->sshSession !== null);
+    }
+
+    /**
      * Wraps {@see AuthDispatcher::dispatch()} with rate-limiter calls,
      * logging, and the typed `AuthenticationException` on rejection.
      * The dispatcher owns the ssh2_auth_* call selection; this method
@@ -2687,12 +2772,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     }
 
     /**
-     * @return int<0, max>|null
+     * @return int<0, max>|null null when the server has no size for the path
+     * @throws ConnectionException the session is dead, or there is none
      */
     private function statSize(string $remotePath): ?int
     {
-        $sftp = $this->requireSftp();
-        $stat = $this->ssh2->sftpStat($sftp, $remotePath);
+        $stat = $this->statRemote($remotePath);
         if ($stat === false || ! isset($stat['size'])) {
             return null;
         }

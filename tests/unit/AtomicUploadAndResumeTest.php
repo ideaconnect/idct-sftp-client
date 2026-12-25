@@ -681,6 +681,7 @@ final class AtomicUploadAndResumeTest extends TestCase
     public function testResumeDownloadMissingRemoteThrows(): void
     {
         $client = $this->newConnectedClient();
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpStat')->willReturn(false);
 
         $this->expectException(TransferException::class);

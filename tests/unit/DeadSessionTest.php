@@ -1,0 +1,722 @@
+<?php
+
+declare(strict_types=1);
+
+namespace IDCT\Networking\Ssh\Tests;
+
+use IDCT\Networking\Ssh\Auth\AuthMode;
+use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Directory\DirectoryFailure;
+use IDCT\Networking\Ssh\Directory\DownloadResult;
+use IDCT\Networking\Ssh\Directory\EntryType;
+use IDCT\Networking\Ssh\Directory\RemoteEntry;
+use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
+use IDCT\Networking\Ssh\Exception\ConnectionException;
+use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
+use IDCT\Networking\Ssh\Exception\SshException;
+use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
+use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
+use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
+use IDCT\Networking\Ssh\SftpClient;
+use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper;
+use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\UsesClass;
+use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * An SSH session that dies between two remote calls (#56).
+ *
+ * ext-ssh2 returns the same `false` for "the server says no" and "there is
+ * no server any more". A directory operation that takes the second for the
+ * first leaves files out and returns normally, so these tests end the
+ * session at one chosen call and check that the tree still arrives whole,
+ * or that the call says what is missing.
+ *
+ * Every session of the fake server has an SFTP handle with an id of its
+ * own, which is also the host of its stream URIs. {@see dropSession()}
+ * makes every later call with the current id fail, the direct ones and the
+ * stream ones; a reconnect gets the next id and works. Directories list in
+ * sorted order, so `/tree/a.txt` is always the first entry of
+ * {@see plantTree()}.
+ */
+#[CoversClass(SftpClient::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Retry\RetryClassifier::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Auth\AuthDispatcher::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Transfer\StreamCopier::class)]
+#[UsesClass(AuthMode::class)]
+#[UsesClass(Credentials::class)]
+#[UsesClass(NoRetryPolicy::class)]
+#[UsesClass(DirectoryFailure::class)]
+#[UsesClass(DownloadResult::class)]
+#[UsesClass(EntryType::class)]
+#[UsesClass(RemoteEntry::class)]
+#[UsesClass(SymlinkPolicy::class)]
+#[UsesClass(ConnectionException::class)]
+#[UsesClass(RemoteFilesystemException::class)]
+#[UsesClass(SshException::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Exception\TransferException::class)]
+#[UsesClass(\IDCT\Networking\Ssh\Path\PathValidator::class)]
+final class DeadSessionTest extends TestCase
+{
+    /** Remote path below /tree => contents; every file has a size of its own. */
+    private const FILES = [
+        'a.txt' => 'a',
+        'b.txt' => 'bb',
+        'nested/d.txt' => 'dddd',
+        'nested/deep/e.txt' => 'eeeee',
+        'z.txt' => 'zzzzzzz',
+    ];
+
+    private const BYTES = 1 + 2 + 4 + 5 + 7;
+
+    private SftpFixture $fixture;
+
+    /** @var Ssh2FunctionsInterface&MockObject */
+    private Ssh2FunctionsInterface $ssh2;
+
+    /** SFTP sessions opened so far; also the id of the current handle. */
+    private int $sessions = 0;
+
+    private bool $serverIsGone = false;
+
+    private bool $serverDeniesRootStat = false;
+
+    /** @var array<string, true> remote paths a live server cannot stat */
+    private array $unstatable = [];
+
+    protected function setUp(): void
+    {
+        $this->fixture = new SftpFixture();
+        $this->ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
+        $this->ssh2->method('connect')->willReturnCallback(
+            fn(): object|false => $this->serverIsGone ? false : new \stdClass(),
+        );
+        $this->ssh2->method('authPassword')->willReturn(true);
+        $this->ssh2->method('sftp')->willReturnCallback(function (): object {
+            $handle = new \stdClass();
+            $handle->id = ++$this->sessions;
+
+            return $handle;
+        });
+        $this->ssh2->method('sftpStreamUri')->willReturnCallback($this->uri(...));
+        $this->ssh2->method('sftpRealpath')->willReturnCallback(
+            fn(object $h, string $p): string|false => $this->answers($h, 'sftpRealpath', $p) ? '/' : false,
+        );
+        $this->ssh2->method('sftpStat')->willReturnCallback(function (object $h, string $p): array|false {
+            if (! $this->answers($h, 'sftpStat', $p) || isset($this->unstatable[$p])) {
+                return false;
+            }
+            if ($p === '/' && $this->serverDeniesRootStat) {
+                return false;
+            }
+            clearstatcache();
+
+            return @stat($this->fixture->rootDir . $p);
+        });
+        $this->ssh2->method('sftpRename')->willReturnCallback(
+            fn(object $h, string $from, string $to): bool => $this->answers($h, 'sftpRename', $from)
+                && rename($this->fixture->rootDir . $from, $this->fixture->rootDir . $to),
+        );
+        $this->ssh2->method('sftpUnlink')->willReturnCallback(
+            fn(object $h, string $p): bool => $this->answers($h, 'sftpUnlink', $p)
+                && @unlink($this->fixture->rootDir . $p),
+        );
+        $this->ssh2->method('sftpRmdir')->willReturnCallback(
+            fn(object $h, string $p): bool => $this->answers($h, 'sftpRmdir', $p)
+                && @rmdir($this->fixture->rootDir . $p),
+        );
+    }
+
+    // ─── downloadDirectory() ──────────────────────────────────────────
+
+    public function testDownloadDirectoryDeliversTheWholeTreeWhenTheSessionDropsAfterTheFirstFile(): void
+    {
+        $this->plantTree();
+
+        $result = $this->client()->downloadDirectory('/tree', $this->local(), $this->dropAfterFirstFile());
+
+        $this->assertTreeArrived($result);
+    }
+
+    public function testDownloadDirectoryThrowsWithoutARetry(): void
+    {
+        $this->plantTree();
+        $client = $this->client(new NoRetryPolicy());
+
+        $this->expectException(ConnectionException::class);
+        $client->downloadDirectory('/tree', $this->local(), $this->dropAfterFirstFile());
+    }
+
+    public function testDownloadDirectoryBestEffortListsEveryMissingEntryAsAFailureWithoutARetry(): void
+    {
+        $this->plantTree();
+
+        $result = $this->client(new NoRetryPolicy())
+            ->downloadDirectory('/tree', $this->local(), $this->dropAfterFirstFile(), bestEffort: true);
+
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame([], $result->skipped);
+        self::assertSame(['/tree/b.txt', '/tree/nested', '/tree/z.txt'], $this->failedPaths($result));
+        self::assertSame(
+            array_fill(0, 3, ConnectionException::class),
+            array_map(static fn(DirectoryFailure $f): string => $f->exceptionClass, $result->failures),
+        );
+    }
+
+    /**
+     * readdir() of /tree reports `.`, `..`, four names, then the end.
+     *
+     * @return iterable<string, array{int}>
+     */
+    public static function dropsInsideTheListing(): iterable
+    {
+        yield 'at the first name' => [3];
+        yield 'in the middle' => [5];
+        yield 'after the last name' => [7];
+    }
+
+    #[DataProvider('dropsInsideTheListing')]
+    public function testDownloadDirectoryListsAgainWhenTheSessionDropsInsideAListing(int $readdir): void
+    {
+        $this->plantTree();
+        $this->dropAt('readdir', '/tree', $readdir);
+
+        $result = $this->client()->downloadDirectory('/tree', $this->local());
+
+        $this->assertTreeArrived($result);
+    }
+
+    #[DataProvider('dropsInsideTheListing')]
+    public function testDownloadDirectoryThrowsOnADropInsideAListingWithoutARetry(int $readdir): void
+    {
+        $this->plantTree();
+        $this->dropAt('readdir', '/tree', $readdir);
+        $client = $this->client(new NoRetryPolicy());
+
+        $this->expectException(ConnectionException::class);
+        $client->downloadDirectory('/tree', $this->local());
+    }
+
+    /**
+     * Without a retry the rest of the tree is lost too, so the directory is
+     * the last entry here: what is left is its own failure.
+     */
+    #[DataProvider('dropsInsideASmallListing')]
+    public function testDownloadDirectoryBestEffortMakesADropInsideASubdirectorysListingOneFailure(int $readdir): void
+    {
+        $this->fixture->writeRemote('/tree/a.txt', 'a');
+        $this->fixture->writeRemote('/tree/sub/x.txt', 'xx');
+        $this->fixture->writeRemote('/tree/sub/y.txt', 'yyy');
+        $this->dropAt('readdir', '/tree/sub', $readdir);
+
+        $result = $this->client(new NoRetryPolicy())->downloadDirectory('/tree', $this->local(), bestEffort: true);
+
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame([], $result->skipped);
+        self::assertSame(['/tree/sub'], $this->failedPaths($result));
+    }
+
+    /**
+     * @return iterable<string, array{int}>
+     */
+    public static function dropsInsideASmallListing(): iterable
+    {
+        yield 'at the first name' => [3];
+        yield 'in the middle' => [4];
+        yield 'after the last name' => [5];
+    }
+
+    public function testDownloadDirectoryReconnectsWhenTheSessionDropsBetweenASubdirectorysTypeAndItsListing(): void
+    {
+        $this->plantTree();
+        // opendir() is the first request of that listing: PHP answers its
+        // stat() from the classification's lstat().
+        $this->dropAt('opendir', '/tree/nested');
+
+        $result = $this->client()->downloadDirectory('/tree', $this->local());
+
+        $this->assertTreeArrived($result);
+    }
+
+    public function testDownloadDirectoryReconnectsWhenTheSessionDroppedBeforeTheCall(): void
+    {
+        $this->plantTree();
+        $client = $this->client();
+        $this->dropSession();
+
+        $result = $client->downloadDirectory('/tree', $this->local());
+
+        $this->assertTreeArrived($result);
+    }
+
+    public function testDownloadDirectoryReconnectsAtAFilesOwnStat(): void
+    {
+        $this->plantTree();
+        // The classification asks lstat() only: this stat is download()'s.
+        $this->dropAt('sftpStat', '/tree/b.txt');
+
+        $result = $this->client()->downloadDirectory('/tree', $this->local());
+
+        $this->assertTreeArrived($result);
+    }
+
+    public function testDownloadDirectoryBestEffortStopsAskingThePolicyWhenTheServerStaysGone(): void
+    {
+        $this->plantTree();
+        $policy = $this->countingPolicy();
+
+        $result = $this->client($policy)
+            ->downloadDirectory('/tree', $this->local(), $this->dropAfterFirstFile(serverIsGone: true), bestEffort: true);
+
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame([], $result->skipped);
+        self::assertSame(['/tree/b.txt', '/tree/nested', '/tree/z.txt'], $this->failedPaths($result));
+        // One question per entry: only the first can reconnect, and the
+        // others must not sleep through the policy without a session.
+        self::assertSame([1, 1, 1], $policy->asked);
+    }
+
+    public function testDownloadDirectoryThrowsWhenTheServerStaysGone(): void
+    {
+        $this->plantTree();
+        $client = $this->client();
+
+        $this->expectException(ConnectionException::class);
+        $client->downloadDirectory('/tree', $this->local(), $this->dropAfterFirstFile(serverIsGone: true));
+    }
+
+    public function testAFileThatArrivedBeforeTheDropIsNeitherAFailureNorWithoutItsBytes(): void
+    {
+        $this->fixture->writeRemote('/tree/only.txt', 'payload');
+
+        $result = $this->client(new NoRetryPolicy())
+            ->downloadDirectory('/tree', $this->local(), $this->dropAfterFirstFile(), bestEffort: true);
+
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame(7, $result->bytesTransferred);
+        self::assertSame([], $result->failures);
+        self::assertSame([], $result->skipped);
+    }
+
+    public function testAFileItsListenerMovedAwayIsStillTransferred(): void
+    {
+        $this->fixture->writeRemote('/tree/only.txt', 'payload');
+        $moveAway = fn(): bool => rename($this->local() . '/only.txt', $this->fixture->rootDir . '/moved.txt');
+
+        $result = $this->client()
+            ->downloadDirectory('/tree', $this->local(), $this->onFirstCompleted($moveAway), bestEffort: true);
+
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame([], $result->failures);
+        self::assertSame('payload', $this->fixture->readRemote('/moved.txt'));
+    }
+
+    // ─── a live server that cannot stat an entry ──────────────────────
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function rootStatAnswers(): iterable
+    {
+        yield 'the server allows a stat of /' => [false];
+        yield 'the server denies a stat of /' => [true];
+    }
+
+    #[DataProvider('rootStatAnswers')]
+    public function testAnEntryALiveServerCannotStatIsOtherAndSkippedWithoutAReconnect(bool $denied): void
+    {
+        $this->plantTree();
+        $this->serverDeniesRootStat = $denied;
+        $this->unstatable['/tree/b.txt'] = true;
+        FakeSftpStreamWrapper::$statFailures['ssh2.sftp://1/tree/b.txt'] = true;
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+
+        $result = $client->downloadDirectory('/tree', $this->local());
+        $entries = $this->entries($client->walk('/tree'));
+
+        self::assertSame(['/tree/b.txt'], $result->skipped);
+        self::assertSame([], $result->failures);
+        self::assertSame(\count(self::FILES) - 1, $result->filesTransferred);
+        self::assertSame([EntryType::Other, null], $entries['/tree/b.txt']);
+        self::assertSame(1, $this->sessions);
+        self::assertSame([], $policy->asked);
+    }
+
+    // ─── walk() ───────────────────────────────────────────────────────
+
+    public function testWalkYieldsEveryEntryWithItsTypeAndSizeWhenTheSessionDropsAfterTheFirst(): void
+    {
+        $this->plantTree();
+
+        $entries = $this->entries($this->client()->walk('/tree'), dropAfterFirst: true);
+
+        self::assertSame($this->wholeTree(), $entries);
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testWalkThrowsWithoutARetry(): void
+    {
+        $this->plantTree();
+        $walk = $this->client(new NoRetryPolicy())->walk('/tree');
+
+        $this->expectException(ConnectionException::class);
+        $this->entries($walk, dropAfterFirst: true);
+    }
+
+    #[DataProvider('dropsInsideTheListing')]
+    public function testWalkListsAgainWhenTheSessionDropsInsideAListing(int $readdir): void
+    {
+        $this->plantTree();
+        $this->dropAt('readdir', '/tree', $readdir);
+
+        self::assertSame($this->wholeTree(), $this->entries($this->client()->walk('/tree')));
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testWalkAsksAgainForASizeTheDropTook(): void
+    {
+        $this->plantTree();
+        // The type came from lstat(); the first sftpStat is the size.
+        $this->dropAt('sftpStat', '/tree/b.txt');
+
+        self::assertSame($this->wholeTree(), $this->entries($this->client()->walk('/tree')));
+        self::assertSame(2, $this->sessions);
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function dropsAmongLinks(): iterable
+    {
+        yield 'after the first entry' => [true];
+        yield "at a link's target stat" => [false];
+    }
+
+    #[DataProvider('dropsAmongLinks')]
+    public function testWalkFollowResolvesEveryLinkOnTheNewSession(bool $afterFirst): void
+    {
+        $expected = [];
+        mkdir($this->fixture->rootDir . '/links');
+        foreach (['a' => 'a', 'b' => 'bb', 'c' => 'ccc'] as $name => $contents) {
+            $this->fixture->writeRemote('/targets/' . $name, $contents);
+            symlink($this->fixture->rootDir . '/targets/' . $name, $this->fixture->rootDir . '/links/' . $name);
+            $expected['/links/' . $name] = [EntryType::File, \strlen($contents)];
+        }
+        if (! $afterFirst) {
+            $this->dropAt('sftpStat', '/links/b');
+        }
+
+        $entries = $this->entries($this->client()->walk('/links', SymlinkPolicy::Follow), $afterFirst);
+
+        self::assertSame($expected, $entries);
+        self::assertSame(2, $this->sessions);
+    }
+
+    // ─── getFileList() ────────────────────────────────────────────────
+
+    /**
+     * @return iterable<string, array{string, int}>
+     */
+    public static function dropsOfAListing(): iterable
+    {
+        yield 'before the call' => ['stat', 1];
+        yield 'at opendir()' => ['opendir', 1];
+        yield 'at the first name' => ['readdir', 3];
+        yield 'in the middle' => ['readdir', 5];
+        yield 'after the last name' => ['readdir', 7];
+    }
+
+    #[DataProvider('dropsOfAListing')]
+    public function testGetFileListThrowsOnADroppedSessionAndDoesNotRetry(string $call, int $nth): void
+    {
+        $this->plantTree();
+        $this->dropAt($call, '/tree', $nth);
+        $client = $this->client();
+
+        try {
+            $client->getFileList('/tree');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame(1, $this->sessions);
+        }
+    }
+
+    public function testGetFileListOfAMissingDirectoryOnALiveSessionIsNotAConnectionProblem(): void
+    {
+        $client = $this->client();
+
+        try {
+            $client->getFileList('/missing');
+            self::fail('expected RemoteFilesystemException');
+        } catch (RemoteFilesystemException $e) {
+            self::assertStringContainsString('does not exist', $e->getMessage());
+            self::assertSame(1, $this->sessions);
+        }
+    }
+
+    // ─── single transfers ─────────────────────────────────────────────
+
+    public function testDownloadReconnectsWhenTheSessionDroppedBeforeTheCall(): void
+    {
+        $this->fixture->writeRemote('/x.txt', 'payload');
+        $client = $this->client();
+        $this->dropSession();
+
+        $client->download('/x.txt', $this->fixture->rootDir . '/got.txt');
+
+        self::assertSame('payload', $this->fixture->readRemote('/got.txt'));
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testDownloadStreamReconnectsWhenTheSessionDroppedBeforeTheCall(): void
+    {
+        $this->fixture->writeRemote('/x.txt', 'payload');
+        $client = $this->client();
+        $sink = fopen('php://memory', 'w+b');
+        self::assertNotFalse($sink);
+        $this->dropSession();
+
+        try {
+            self::assertSame(7, $client->downloadStream('/x.txt', $sink));
+            self::assertSame('payload', stream_get_contents($sink, offset: 0));
+        } finally {
+            fclose($sink);
+        }
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testResumeDownloadReconnectsWhenTheSessionDroppedBeforeTheCall(): void
+    {
+        $this->fixture->writeRemote('/x.txt', 'payload');
+        $this->fixture->writeRemote('/got.txt', 'pay');
+        $client = $this->client();
+        $this->dropSession();
+
+        $client->resumeDownload('/x.txt', $this->fixture->rootDir . '/got.txt');
+
+        self::assertSame('payload', $this->fixture->readRemote('/got.txt'));
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testUploadReconnectsWhenTheSessionDropsBeforeItsSizeCheck(): void
+    {
+        $this->fixture->writeRemote('/source.txt', 'payload');
+        $client = $this->client()->enableFileSizeVerification()->disableAtomicUploads();
+        $this->dropAt('sftpStat', '/x.txt');
+
+        $client->upload($this->fixture->rootDir . '/source.txt', '/x.txt');
+
+        self::assertSame('payload', $this->fixture->readRemote('/x.txt'));
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testResumeUploadReconnectsWhenTheSessionDropsBeforeItsSizeCheck(): void
+    {
+        $this->fixture->writeRemote('/source.txt', 'payload');
+        $client = $this->client()->enableFileSizeVerification();
+        // The first stat of the partial looks for the offset to resume at.
+        $this->dropAt('sftpStat', '/.x.txt.resume', 2);
+
+        $client->resumeUpload($this->fixture->rootDir . '/source.txt', '/x.txt');
+
+        self::assertSame('payload', $this->fixture->readRemote('/x.txt'));
+        self::assertFalse($this->fixture->remoteExists('/.x.txt.resume'));
+        self::assertSame(2, $this->sessions);
+    }
+
+    // ─── removeDirectoryTree() ────────────────────────────────────────
+
+    #[DataProvider('dropsInsideTheListing')]
+    public function testRemoveDirectoryTreeStopsOnADropInsideAListingAndRemovesNothing(int $readdir): void
+    {
+        $this->plantTree();
+        $this->dropAt('readdir', '/tree', $readdir);
+        $client = $this->client();
+
+        try {
+            $client->removeDirectoryTree('/tree');
+            self::fail('expected an SshException');
+        } catch (SshException) {
+            self::assertSame(1, $this->sessions);
+        }
+        foreach (self::FILES as $path => $contents) {
+            self::assertSame($contents, $this->fixture->readRemote('/tree/' . $path));
+        }
+    }
+
+    public function testRemoveDirectoryTreeReportsTheDropAsAConnectionProblem(): void
+    {
+        $this->plantTree();
+        $this->dropAt('lstat', '/tree/a.txt');
+        $client = $this->client();
+
+        $this->expectException(ConnectionException::class);
+        $client->removeDirectoryTree('/tree');
+    }
+
+    // ─── the fake server ──────────────────────────────────────────────
+
+    private function client(?RetryPolicyInterface $policy = null): SftpClient
+    {
+        $client = new SftpClient(false, $this->ssh2, $policy ?? $this->countingPolicy());
+        $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+
+        return $client->connect('example.com');
+    }
+
+    private function dropSession(): void
+    {
+        FakeSftpStreamWrapper::$deadHandles[$this->sessions] = true;
+    }
+
+    /** Ends the session right before the `$nth` `$call` for `$path`; that call fails already. */
+    private function dropAt(string $call, string $path, int $nth = 1): void
+    {
+        $seen = 0;
+        FakeSftpStreamWrapper::$beforeCall = function (string $made, string $uri) use ($call, $path, $nth, &$seen): void {
+            if ($made === $call && parse_url($uri, PHP_URL_PATH) === $path && ++$seen === $nth) {
+                $this->dropSession();
+            }
+        };
+    }
+
+    private function dropAfterFirstFile(bool $serverIsGone = false): ProgressListenerInterface
+    {
+        return $this->onFirstCompleted(function () use ($serverIsGone): void {
+            $this->dropSession();
+            $this->serverIsGone = $serverIsGone;
+        });
+    }
+
+    private function onFirstCompleted(\Closure $then): ProgressListenerInterface
+    {
+        return new class ($then) implements ProgressListenerInterface {
+            public function __construct(private ?\Closure $then) {}
+
+            public function started(string $operation, ?int $totalBytes): void {}
+
+            public function progress(int $bytesDone): void {}
+
+            public function completed(int $bytesDone): void
+            {
+                $then = $this->then;
+                $this->then = null;
+                if ($then !== null) {
+                    $then();
+                }
+            }
+
+            public function failed(\Throwable $e): void {}
+        };
+    }
+
+    /**
+     * Retries five times after 1 ms and records each question.
+     *
+     * @return RetryPolicyInterface&object{asked: list<int>}
+     */
+    private function countingPolicy(): RetryPolicyInterface
+    {
+        return new class implements RetryPolicyInterface {
+            /** @var list<int> the attempt number of each question */
+            public array $asked = [];
+
+            public function nextDelayMs(int $attempt, SshException $lastError): int
+            {
+                $this->asked[] = $attempt;
+
+                return $attempt > 5 ? 0 : 1;
+            }
+        };
+    }
+
+    private function uri(object $handle, string $path): string
+    {
+        return 'ssh2.sftp://' . $handle->id . '/' . ltrim($path, '/');
+    }
+
+    /** Whether the server behind `$handle` answers a direct call at all. */
+    private function answers(object $handle, string $call, string $path): bool
+    {
+        $uri = $this->uri($handle, $path);
+        if (FakeSftpStreamWrapper::$beforeCall !== null) {
+            (FakeSftpStreamWrapper::$beforeCall)($call, $uri);
+        }
+
+        return ! FakeSftpStreamWrapper::isDead($uri);
+    }
+
+    // ─── trees ────────────────────────────────────────────────────────
+
+    private function plantTree(): void
+    {
+        foreach (self::FILES as $path => $contents) {
+            $this->fixture->writeRemote('/tree/' . $path, $contents);
+        }
+    }
+
+    private function local(): string
+    {
+        return $this->fixture->rootDir . '/local';
+    }
+
+    private function assertTreeArrived(DownloadResult $result): void
+    {
+        foreach (self::FILES as $path => $contents) {
+            self::assertStringEqualsFile($this->local() . '/' . $path, $contents);
+        }
+        self::assertSame(\count(self::FILES), $result->filesTransferred);
+        self::assertSame(self::BYTES, $result->bytesTransferred);
+        self::assertSame([], $result->skipped);
+        self::assertSame([], $result->failures);
+        self::assertSame(2, $this->sessions);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function failedPaths(DownloadResult $result): array
+    {
+        return array_map(static fn(DirectoryFailure $f): string => $f->path, $result->failures);
+    }
+
+    /**
+     * @param iterable<RemoteEntry> $walk
+     * @return array<string, array{EntryType, int|null}>
+     */
+    private function entries(iterable $walk, bool $dropAfterFirst = false): array
+    {
+        $entries = [];
+        foreach ($walk as $entry) {
+            if ($dropAfterFirst && $entries === []) {
+                $this->dropSession();
+            }
+            $entries[$entry->path] = [$entry->type, $entry->size];
+        }
+
+        return $entries;
+    }
+
+    /**
+     * What walk() yields for {@see plantTree()}, in its order.
+     *
+     * @return array<string, array{EntryType, int|null}>
+     */
+    private function wholeTree(): array
+    {
+        return [
+            '/tree/a.txt' => [EntryType::File, 1],
+            '/tree/b.txt' => [EntryType::File, 2],
+            '/tree/nested/d.txt' => [EntryType::File, 4],
+            '/tree/nested/deep/e.txt' => [EntryType::File, 5],
+            '/tree/nested/deep' => [EntryType::Directory, null],
+            '/tree/nested' => [EntryType::Directory, null],
+            '/tree/z.txt' => [EntryType::File, 7],
+        ];
+    }
+}

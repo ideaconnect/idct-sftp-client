@@ -595,6 +595,7 @@ final class SftpClientTest extends TestCase
     public function testDownloadMissingRemoteFileThrows(): void
     {
         $client = $this->newConnectedClient();
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpStat')->willReturn(false);
 
         $this->expectException(TransferException::class);
@@ -832,6 +833,7 @@ final class SftpClientTest extends TestCase
     {
         $local = $this->localFile('v', 'hello');
         $client = $this->newConnectedClient(verifyFileSize: true);
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
 
         $this->ssh2->method('sftpStat')->willReturn(false);
         $this->ssh2->method('sftpStreamUri')->willReturnCallback(
@@ -1004,6 +1006,7 @@ final class SftpClientTest extends TestCase
     public function testGetFileListMissingDirectoryThrows(): void
     {
         $client = $this->newConnectedClient();
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpStreamUri')->willReturn('ssh2.sftp://1/missing');
         // url_stat on the fixture returns false because the dir doesn't exist.
         $this->expectException(RemoteFilesystemException::class);
@@ -1015,6 +1018,7 @@ final class SftpClientTest extends TestCase
     {
         $this->fixture->writeRemote('/dir/a', '');
         $client = $this->newConnectedClient();
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $uri = 'ssh2.sftp://1/dir';
         $this->ssh2->method('sftpStreamUri')->willReturn($uri);
         // Stat succeeds (the dir exists) but opendir is forced to fail.
@@ -1030,6 +1034,7 @@ final class SftpClientTest extends TestCase
         $this->fixture->writeRemote('/dir/a.txt', '');
         $this->fixture->writeRemote('/dir/b.txt', '');
         $client = $this->newConnectedClient();
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpStreamUri')->willReturn('ssh2.sftp://1/dir');
 
         $entries = $client->getFileList('/dir');
@@ -1041,6 +1046,7 @@ final class SftpClientTest extends TestCase
     {
         $this->fixture->writeRemote('/dir/a', '');
         $client = $this->newConnectedClient();
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpStreamUri')->willReturn('ssh2.sftp://1/dir');
 
         $entries = $client->getFileList('/dir', includeDotEntries: true);
