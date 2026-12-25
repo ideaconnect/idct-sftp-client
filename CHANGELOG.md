@@ -80,7 +80,7 @@
     `RetryClassifier`'s fragments, so the call fails at once; the
     fragment list itself is unchanged. `resumeUpload()` still keeps its
     `.resume` partial after a failure, and a later call only repeats the
-    rename. A session that drops at that rename is not a refusal: it is
+    rename. A session that drops at the first rename is not a refusal: it is
     still retried (#55).
   - The extra requests (a stat, two renames, an unlink) happen only when
     the first rename fails: a new destination costs nothing extra. The
@@ -311,19 +311,22 @@
     1.0.2 failed with `unable to create remote directory` at the next
     subdirectory, and a `$remoteDir` that was not there yet was not created
     when the session had dropped before the call.
-  - Where the policy gives up (`NoRetryPolicy`, a server that stays away),
-    the call throws `ConnectionException`. With `bestEffort` it returns and
-    has the entries in `failures`, except when the session was lost while
-    `$remoteDir` itself was checked or created: that still throws. After a
-    failed reconnect the remaining entries fail at once and do not wait for
-    the policy again.
-  - The exception class changes where nothing retries. 1.0.2 threw
-    `TransferException` when the session had dropped before a call that met
-    a file first, at a conflict check or at the `mkdir` of `$remoteDir`,
-    and `RemoteFilesystemException` when it met a directory first or at a
-    subdirectory's stat. All of these are `ConnectionException` now, and so
-    is a drop at the final rename of `upload()`, `uploadStream()` and
-    `resumeUpload()`, which was a `TransferException`.
+  - Where the policy gives up, the call throws. After a failed reconnect
+    that is a `ConnectionException`. With `NoRetryPolicy` it is one when the
+    drop shows at `$remoteDir`, at a subdirectory, at a conflict check or at
+    a file's size check or first rename. A drop that shows while a file is
+    opened or copied is still a `TransferException` there, as in 1.0.2.
+  - With `bestEffort` the call returns and has the entries in `failures`.
+    One case is new: when the policy gives up while `$remoteDir` itself is
+    checked or created, the call throws `ConnectionException`. 1.0.2
+    returned there, with every entry in `failures`. After a failed reconnect
+    the remaining entries fail at once and do not wait for the policy again.
+  - Where the policy gives up, the exception class changed. 1.0.2 threw
+    `RemoteFilesystemException` when a directory came next after the drop.
+    With `NoRetryPolicy` it threw `TransferException` when a file came next,
+    and at the first rename of `upload()`, `uploadStream()` and
+    `resumeUpload()`. These are `ConnectionException` now, except for a file
+    that is opened or copied with `NoRetryPolicy`.
   - The cost is one more request for each file that is not there yet under
     `Skip` and `Fail`, and for each directory that is created.
 

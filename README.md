@@ -333,7 +333,7 @@ renames the partial into place and deletes the backup. `upload()`,
 - A directory, or anything else that is not a regular file, at the
   destination is never moved: the call throws.
 - A refused rename is not retried: sending the file again gets the same
-  answer. A session that drops at that rename is not a refusal, and is
+  answer. A session that drops at the first rename is not a refusal, and is
   retried.
 - A new destination costs nothing extra: the extra requests happen only
   when the first rename fails.
