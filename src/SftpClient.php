@@ -1532,10 +1532,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * Every failure throws a {@see TransferException} whose message holds
      * none of {@see RetryClassifier::RETRYABLE_TRANSFER_MESSAGE_FRAGMENTS}:
      * a refused rename is the server's answer, and sending the file again
-     * does not change it.
+     * does not change it. The exception to that: a session that dropped at
+     * the first rename is a {@see ConnectionException}, which is retried.
      *
      * @param resource $sftp
      * @throws TransferException
+     * @throws ConnectionException
      */
     private function renameIntoPlace(mixed $sftp, string $partialPath, string $finalPath): void
     {
@@ -1549,7 +1551,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $failure = 'Could not move the upload into place at ' . $finalPath
             . ': rename of partial ' . $partialPath . ' failed';
 
-        $stat = $this->ssh2->sftpStat($sftp, $finalPath);
+        $stat = $this->statRemote($finalPath);
         if ($stat === false) {
             throw new TransferException($failure . ', and the destination does not exist');
         }

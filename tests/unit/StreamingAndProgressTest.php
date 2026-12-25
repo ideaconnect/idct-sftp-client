@@ -165,6 +165,7 @@ final class StreamingAndProgressTest extends TestCase
         $listener = new RecordingProgressListener();
         $client = $this->newConnectedClient(atomic: true);
 
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpRename')->willReturn(false);
         $this->ssh2->method('sftpUnlink')->willReturn(true);
         $this->ssh2->method('sftpStreamUri')->willReturnCallback(

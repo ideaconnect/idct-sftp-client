@@ -568,6 +568,63 @@ final class DeadSessionTest extends TestCase
         self::assertSame(2, $this->sessions);
     }
 
+    // ─── uploads: a drop at the final rename ──────────────────────────
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function uploadsAtTheirRename(): iterable
+    {
+        foreach (['upload', 'uploadStream', 'resumeUpload'] as $method) {
+            yield $method . '() onto a new path' => [$method, false];
+            yield $method . '() onto an existing file' => [$method, true];
+        }
+    }
+
+    #[DataProvider('uploadsAtTheirRename')]
+    public function testUploadArrivesWhenTheSessionDropsAtTheFinalRename(string $method, bool $exists): void
+    {
+        $client = $this->client();
+
+        $this->sendWithADropAtTheRename($client, $method, $exists);
+
+        self::assertSame('payload', $this->fixture->readRemote('/x.txt'));
+        self::assertSame(2, $this->sessions);
+    }
+
+    #[DataProvider('uploadsAtTheirRename')]
+    public function testUploadThrowsOnADropAtTheFinalRenameWithoutARetry(string $method, bool $exists): void
+    {
+        $client = $this->client(new NoRetryPolicy());
+
+        try {
+            $this->sendWithADropAtTheRename($client, $method, $exists);
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame($exists ? 'old' : false, $this->fixture->readRemote('/x.txt'));
+            self::assertSame(1, $this->sessions);
+        }
+    }
+
+    public function testUploadStreamFromAPipeIsNotRetriedWhenTheSessionDropsAtTheFinalRename(): void
+    {
+        $this->fixture->writeRemote('/x.txt', 'old');
+        $pipe = popen('printf payload', 'r');
+        self::assertNotFalse($pipe);
+        $client = $this->client();
+        $this->dropAtTheFirstRename();
+
+        try {
+            $client->uploadStream($pipe, '/x.txt');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame('old', $this->fixture->readRemote('/x.txt'));
+            self::assertSame(1, $this->sessions);
+        } finally {
+            pclose($pipe);
+        }
+    }
+
     // ─── removeDirectoryTree() ────────────────────────────────────────
 
     #[DataProvider('dropsInsideTheListing')]
@@ -908,6 +965,42 @@ final class DeadSessionTest extends TestCase
                 $this->dropSession();
             }
         };
+    }
+
+    /** For a partial whose name is random: {@see dropAt()} needs the path. */
+    private function dropAtTheFirstRename(): void
+    {
+        $seen = false;
+        FakeSftpStreamWrapper::$beforeCall = function (string $made) use (&$seen): void {
+            if ($made === 'sftpRename' && ! $seen) {
+                $seen = true;
+                $this->dropSession();
+            }
+        };
+    }
+
+    /** Sends `payload` to /x.txt, which holds `old` when `$exists`. */
+    private function sendWithADropAtTheRename(SftpClient $client, string $method, bool $exists): void
+    {
+        $source = $this->fixture->rootDir . '/source.txt';
+        $this->fixture->writeRemote('/source.txt', 'payload');
+        if ($exists) {
+            $this->fixture->writeRemote('/x.txt', 'old');
+        }
+        $this->dropAtTheFirstRename();
+
+        if ($method !== 'uploadStream') {
+            $client->$method($source, '/x.txt');
+
+            return;
+        }
+        $stream = fopen($source, 'rb');
+        self::assertNotFalse($stream);
+        try {
+            $client->uploadStream($stream, '/x.txt');
+        } finally {
+            fclose($stream);
+        }
     }
 
     private function dropAfterFirstFile(bool $serverIsGone = false): ProgressListenerInterface
