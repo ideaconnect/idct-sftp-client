@@ -333,7 +333,8 @@ renames the partial into place and deletes the backup. `upload()`,
 - A directory, or anything else that is not a regular file, at the
   destination is never moved: the call throws.
 - A refused rename is not retried: sending the file again gets the same
-  answer.
+  answer. A session that drops at the first rename is not a refusal, and is
+  retried.
 - A new destination costs nothing extra: the extra requests happen only
   when the first rename fails.
 
@@ -548,7 +549,7 @@ recorded in `skipped` with a notice log line.
 > [`directory-ops.feature`](tests/functional/features/directory-ops.feature)
 > (nested round-trip + tree removal),
 > [`fault-injection.feature`](tests/functional/features/fault-injection.feature)
-> (`downloadDirectory()` on a session that dropped),
+> (`downloadDirectory()` and `uploadDirectory()` on a session that dropped),
 > [`readme.feature → walk() yields nested entries in post-order`](tests/functional/features/readme.feature).
 > **Unit tests:** [`DirectoryOperationsTest`](tests/unit/DirectoryOperationsTest.php),
 > [`Directory/DirectoryPolicyTest`](tests/unit/Directory/DirectoryPolicyTest.php) (ConflictPolicy / SymlinkPolicy / best-effort),
@@ -558,8 +559,9 @@ recorded in `skipped` with a notice log line.
 
 ## Retry policy
 
-Every transfer, and every remote read of `downloadDirectory()` and
-`walk()`, is wrapped in a `RetryPolicyInterface`. The default is
+Every transfer, every remote read of `downloadDirectory()` and `walk()`,
+and the conflict check and directory creation of `uploadDirectory()` are
+wrapped in a `RetryPolicyInterface`. The default is
 `ExponentialBackoffRetryPolicy` (5 retries, 200 ms base, 30 s cap, ±30%
 jitter). Swap or disable per-client:
 
@@ -737,7 +739,7 @@ All errors are typed exceptions extending `IDCT\Networking\Ssh\Exception\SshExce
 | Exception                    | When                                          |
 |------------------------------|-----------------------------------------------|
 | `ConfigurationException`     | Missing credentials, bad mode, invalid key path, a fingerprint pin of the wrong shape or one the loaded ext-ssh2 cannot compute |
-| `ConnectionException`        | TCP/handshake failure, fingerprint mismatch, no SFTP session yet, login directory not reported |
+| `ConnectionException`        | TCP/handshake failure, fingerprint mismatch, no SFTP session yet, login directory not reported, dropped session that was not restored |
 | `AuthenticationException`    | `ssh2_auth_*` rejected the credentials        |
 | `TransferException`          | Upload / download / SCP failure               |
 | `RemoteFilesystemException`  | Remote stat / mkdir / rmdir / rename / unlink / list failure |

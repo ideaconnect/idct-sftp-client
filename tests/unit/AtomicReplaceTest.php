@@ -81,6 +81,7 @@ final class AtomicReplaceTest extends TestCase
         $this->ssh2->method('connect')->willReturn(new \stdClass());
         $this->ssh2->method('authPassword')->willReturn(true);
         $this->ssh2->method('sftp')->willReturn(new \stdClass());
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpStreamUri')->willReturnCallback(
             static fn(mixed $h, string $p): string => 'ssh2.sftp://1/' . ltrim($p, '/'),
         );

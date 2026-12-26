@@ -181,6 +181,7 @@ final class AtomicUploadAndResumeTest extends TestCase
     {
         $local = $this->localFile('rename-fail', 'data');
         $client = $this->newConnectedClient(atomic: true);
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
 
         $renamed = false;
         $this->ssh2->method('sftpRename')->willReturnCallback(function () use (&$renamed): bool {
@@ -424,6 +425,7 @@ final class AtomicUploadAndResumeTest extends TestCase
 
             return is_file($abs) ? ['size' => filesize($abs)] : false;
         });
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpRename')->willReturn(false);
         $this->ssh2->expects(self::never())->method('sftpUnlink');
         $this->ssh2->method('sftpStreamUri')->willReturnCallback(

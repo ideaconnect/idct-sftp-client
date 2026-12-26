@@ -138,7 +138,8 @@ interface SftpClientInterface
      * for that moment but never half-written; if the process dies in
      * between, the old file is in the backup. When the second rename fails,
      * the backup is moved back. A directory at the destination is never
-     * replaced, and a refused rename is not retried.
+     * replaced, and a refused rename is not retried. A session that drops
+     * at the first rename is not a refusal, and is retried.
      *
      * SCP transfers are never atomic regardless of this flag — SCP is a
      * one-shot push with no rename step.
@@ -244,8 +245,9 @@ interface SftpClientInterface
 
     /**
      * Install a retry policy used to wrap connect / upload / download /
-     * scpUpload / scpDownload, and the remote reads of
-     * {@see downloadDirectory()} and {@see walk()}. Default is
+     * scpUpload / scpDownload, the remote reads of
+     * {@see downloadDirectory()} and {@see walk()}, and the conflict check
+     * and directory creation of {@see uploadDirectory()}. Default is
      * {@see ExponentialBackoffRetryPolicy} with sensible defaults; pass
      * {@see NoRetryPolicy} to opt out of automatic retries entirely.
      */
@@ -307,7 +309,8 @@ interface SftpClientInterface
      * given.
      *
      * @throws TransferException
-     * @throws ConnectionException the server did not report the login directory a relative path needs
+     * @throws ConnectionException the session was found dropped before the copy and was not
+     *     restored, or the server did not report the login directory a relative path needs
      */
     public function download(
         string $remoteFilePath,
@@ -334,6 +337,8 @@ interface SftpClientInterface
      *
      * @throws TransferException stream copy / open / seek failed, or a longer local file could not be truncated
      * @throws ConfigurationException negative offset, or offset beyond the remote file or beyond the local file
+     * @throws ConnectionException the session was found dropped before the copy and was not
+     *     restored, or the server did not report the login directory a relative path needs
      */
     public function resumeDownload(
         string $remoteFilePath,
@@ -353,7 +358,8 @@ interface SftpClientInterface
      * to it (see {@see setLocalPrefix()}).
      *
      * @throws TransferException
-     * @throws ConnectionException the server did not report the login directory a relative path needs
+     * @throws ConnectionException the session was found dropped at the size check or at the
+     *     final rename and was not restored, or the server did not report the login directory a relative path needs
      */
     public function upload(
         string $localFilePath,
@@ -380,6 +386,8 @@ interface SftpClientInterface
      * @throws TransferException stream copy / open / rename failed
      * @throws ConfigurationException negative offset, offset beyond the local file or beyond the
      *     partial, or a partial longer than the local file
+     * @throws ConnectionException the session was found dropped at the size check or at the
+     *     final rename and was not restored, or the server did not report the login directory a relative path needs
      */
     public function resumeUpload(
         string $localFilePath,
@@ -407,6 +415,8 @@ interface SftpClientInterface
      * @param resource $stream
      * @throws TransferException stream copy / open / rename failed
      * @throws ConfigurationException $stream is not a resource, expectedSize mismatch
+     * @throws ConnectionException the session was found dropped at the final rename and was
+     *     not restored, or the server did not report the login directory a relative path needs
      */
     public function uploadStream(
         mixed $stream,
@@ -435,6 +445,8 @@ interface SftpClientInterface
      * @return int<0, max>
      * @throws TransferException stream copy / open failed
      * @throws ConfigurationException $stream is not a resource
+     * @throws ConnectionException the session was found dropped before the copy and was not
+     *     restored, or the server did not report the login directory a relative path needs
      */
     public function downloadStream(
         string $remoteFilePath,
@@ -442,7 +454,10 @@ interface SftpClientInterface
         ?ProgressListenerInterface $progress = null,
     ): int;
 
-    /** @throws TransferException */
+    /**
+     * @throws TransferException
+     * @throws ConnectionException the session was found dropped before the copy and was not restored
+     */
     public function scpDownload(string $remoteFilePath, ?string $localFileName = null): self;
 
     /** @throws TransferException */
@@ -517,6 +532,9 @@ interface SftpClientInterface
      * @throws ConfigurationException missing local dir or invalid remote path
      * @throws TransferException per-file failure (when `$bestEffort` is false)
      * @throws RemoteFilesystemException mkdir failed, or `Fail`-policy conflict
+     * @throws ConnectionException the session dropped and was not restored. With
+     *     `$bestEffort`, only while `$remoteDir` itself is checked or created; what is
+     *     lost later is recorded in {@see UploadResult::$failures}.
      */
     public function uploadDirectory(
         string $localDir,
