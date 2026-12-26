@@ -80,6 +80,17 @@ Feature: Directory operation policies (Conflict / Symlink / bestEffort)
     Then the upload result reports 1 files and 4 bytes transferred
     And the upload result reports 1 skipped entry
 
+  Scenario: uploadDirectory with symlinks=Follow uploads a directory and a link to it under both names
+    Given I have a local directory "src" with files:
+      | path             | contents |
+      | releases/1/f.txt | release  |
+    And the local directory "src" has a symlink "current" pointing to "releases/1"
+    When I uploadDirectory "src" to "/data/dest" with policies "symlinks=Follow"
+    Then the upload result reports 2 files and 14 bytes transferred
+    And the upload result reports 0 skipped entries
+    And the remote file "/data/dest/releases/1/f.txt" contains "release"
+    And the remote file "/data/dest/current/f.txt" contains "release"
+
   Scenario: uploadDirectory with symlinks=Follow detects a self-cycle without infinite recursion
     # src/inner/real.txt exists. src/loop is a symlink pointing back at
     # src itself — a classic self-cycle. Without cycle detection this
