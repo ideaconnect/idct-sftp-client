@@ -672,6 +672,12 @@ final class AtomicReplaceTest extends TestCase
         self::assertSame([], $this->hiddenEntries());
         self::assertCount(1, $this->renames);
         self::assertSame(['started', 'progress', 'failed'], $events->eventNames());
+        $reason = $events->events[2]['args'][0];
+        self::assertInstanceOf(RemoteFilesystemException::class, $reason);
+        self::assertStringContainsString(
+            'into place at ' . self::FINAL . ': the destination exists',
+            $reason->getMessage(),
+        );
     }
 
     /** @param \Closure(): string $digest */
