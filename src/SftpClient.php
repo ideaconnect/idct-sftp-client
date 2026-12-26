@@ -1994,17 +1994,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $bytes = 0;
         $skipped = [];
         $failures = [];
-        $visited = [];
-        // Seed cycle detector with the local root inode so a symlink
-        // pointing back at the upload's starting point trips the visited
-        // check before we recurse into it. Without this seed, iteration
-        // order determines whether real files end up under the cycle
-        // branch (e.g. /remote/loop/inner/real.txt) instead of the
-        // intended /remote/inner/real.txt.
+        $inside = [];
+        // The upload is inside $localDir from the start, so a link back to
+        // it is a cycle. stat(), not lstat(): $localDir may be a link itself.
         if ($symlinks === SymlinkPolicy::Follow) {
             $rootStat = @stat($localRoot);
             if ($rootStat !== false) {
-                $visited[$rootStat['dev'] . ':' . $rootStat['ino']] = true;
+                $inside[$rootStat['dev'] . ':' . $rootStat['ino']] = true;
             }
         }
 
@@ -2023,7 +2019,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             $onConflict,
             $symlinks,
             $bestEffort,
-            $visited,
+            $inside,
             $files,
             $bytes,
             $skipped,
@@ -2049,8 +2045,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * follow with inode cycle detection, and (c) best-effort
      * collection without each branch fighting the iterator's flags.
      *
-     * @param array<string, true> $visited inode-set keyed by 'dev:ino'
-     * @param-out array<string, true> $visited
+     * @param array<string, true> $inside under {@see SymlinkPolicy::Follow},
+     *        the directories the upload is inside, `$localDir` included,
+     *        keyed by 'dev:ino'
      * @param list<string> $skipped
      * @param-out list<string> $skipped
      * @param list<DirectoryFailure> $failures
@@ -2063,7 +2060,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ConflictPolicy $onConflict,
         SymlinkPolicy $symlinks,
         bool $bestEffort,
-        array &$visited,
+        array $inside,
         int &$files,
         int &$bytes,
         array &$skipped,
@@ -2091,15 +2088,16 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             // For follow mode, classify by RESOLVED target (isDir/isFile
             // on a SplFileInfo of a symlink follows the link).
             if ($info->isDir()) {
-                // Inode cycle detection for symlinked dirs only — regular
-                // dirs in a posix tree never form cycles unless someone's
-                // done something exotic with bind mounts; we still
-                // tolerate it because the cost is one stat() per dir.
+                // A directory the upload is inside already is a cycle. Real
+                // directories are checked too: a link can lead to a parent of
+                // $localDir, and $localDir then appears again below it.
+                // The entry's own key goes into a copy, for its subtree only.
+                $insideEntry = $inside;
                 if ($symlinks === SymlinkPolicy::Follow) {
                     $st = @stat($localPath);
                     if ($st !== false) {
                         $key = $st['dev'] . ':' . $st['ino'];
-                        if (isset($visited[$key])) {
+                        if (isset($inside[$key])) {
                             $skipped[] = $localPath . ' (cycle)';
                             $this->log('debug', 'SFTP upload directory skipped cycle', [
                                 'local' => $localPath,
@@ -2107,7 +2105,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
                             continue;
                         }
-                        $visited[$key] = true;
+                        $insideEntry[$key] = true;
                     }
                 }
 
@@ -2132,7 +2130,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         $onConflict,
                         $symlinks,
                         $bestEffort,
-                        $visited,
+                        $insideEntry,
                         $files,
                         $bytes,
                         $skipped,

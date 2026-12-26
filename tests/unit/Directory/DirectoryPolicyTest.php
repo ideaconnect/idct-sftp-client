@@ -18,6 +18,7 @@ use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -231,6 +232,94 @@ final class DirectoryPolicyTest extends TestCase
             )),
             'deep cycle must be recorded at the link itself, not after a re-entry',
         );
+    }
+
+    /**
+     * A directory is a cycle only while the upload is inside it (#76).
+     *
+     * @param list<string> $files local files, relative to `local/` in the fixture
+     * @param array<string, string> $links link to target, both relative to `local/`
+     * @param list<string> $uploaded files expected under /remote
+     * @param list<string> $cycles cycles expected in `skipped`, relative to `local/src`
+     */
+    #[DataProvider('treesWithSeveralPathsToADirectory')]
+    public function testUploadDirectoryFollowLeavesOutOnlyADirectoryItIsInside(
+        array $files,
+        array $links,
+        array $uploaded,
+        array $cycles,
+    ): void {
+        $local = $this->fixture->rootDir . '/local';
+        foreach ($files as $file) {
+            $this->fixture->writeRemote('/local/' . $file, 'x');
+        }
+        foreach ($links as $link => $target) {
+            symlink(rtrim($local . '/' . $target, '/'), $local . '/' . $link);
+        }
+
+        $client = $this->newConnectedClientWithFakeFs();
+        $result = $client->uploadDirectory($local . '/src', '/remote', symlinks: SymlinkPolicy::Follow);
+
+        $remote = $this->fixture->rootDir . '/remote';
+        $found = [];
+        $iterator = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($remote, \FilesystemIterator::SKIP_DOTS),
+        );
+        foreach ($iterator as $path => $info) {
+            $found[] = substr((string) $path, \strlen($remote) + 1);
+        }
+        $skipped = $result->skipped;
+        sort($found);
+        sort($skipped);
+
+        self::assertSame($uploaded, $found);
+        self::assertSame(
+            array_map(static fn(string $cycle): string => $local . '/src/' . $cycle . ' (cycle)', $cycles),
+            $skipped,
+        );
+    }
+
+    /**
+     * @return iterable<string, array{list<string>, array<string, string>, list<string>, list<string>}>
+     */
+    public static function treesWithSeveralPathsToADirectory(): iterable
+    {
+        yield 'a directory and a link to it' => [
+            ['src/releases/1/f.txt'],
+            ['src/current' => 'src/releases/1'],
+            ['current/f.txt', 'releases/1/f.txt'],
+            [],
+        ];
+        yield 'two links to one directory' => [
+            ['shared/g.txt', 'src/h.txt'],
+            ['src/one' => 'shared', 'src/two' => 'shared'],
+            ['h.txt', 'one/g.txt', 'two/g.txt'],
+            [],
+        ];
+        yield 'two directories that link to each other' => [
+            ['src/a/a.txt', 'src/b/b.txt'],
+            ['src/a/tob' => 'src/b', 'src/b/toa' => 'src/a'],
+            ['a/a.txt', 'a/tob/b.txt', 'b/b.txt', 'b/toa/a.txt'],
+            ['a/tob/toa', 'b/toa/tob'],
+        ];
+        yield 'a link to the parent of the local directory' => [
+            ['src/in.txt', 'top.txt'],
+            ['src/back' => ''],
+            ['back/top.txt', 'in.txt'],
+            ['back/src'],
+        ];
+        yield 'a local directory that is a link, with a link to itself' => [
+            ['real/f.txt'],
+            ['src' => 'real', 'real/self' => 'real'],
+            ['f.txt'],
+            ['self'],
+        ];
+        yield 'a linked directory with a link to itself' => [
+            ['outside/g.txt', 'src/h.txt'],
+            ['src/one' => 'outside', 'outside/self' => 'outside'],
+            ['h.txt', 'one/g.txt'],
+            ['one/self'],
+        ];
     }
 
     // ─── Best-effort on upload ──────────────────────────────────────
