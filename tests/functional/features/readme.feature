@@ -53,6 +53,17 @@ Feature: README examples — every documented code sample backed by a scenario
     Then the walk yielded 3 entries
     And every directory in the walk appears after its children
 
+  Scenario: walk() with SymlinkPolicy::Follow enters symlinked directories and ends at a cycle
+    Given I have a local directory "follow-tree" with files:
+      | path        | contents |
+      | real/in.txt | in       |
+    When I uploadDirectory "follow-tree" to "/data/follow-demo"
+    And the remote directory "/data/follow-demo" has a symlink "first" pointing to "real"
+    And the remote directory "/data/follow-demo" has a symlink "second" pointing to "real"
+    And the remote directory "/data/follow-demo/real" has a symlink "back" pointing to ".."
+    And I walk "/data/follow-demo" following symlinks
+    Then the walk contains exactly: first, first/in.txt, real, real/in.txt, second, second/in.txt
+
   # ─── README § Retry policy — runtime swap + ping ───────────────────
 
   Scenario: setRetryPolicy(NoRetryPolicy) at runtime takes effect

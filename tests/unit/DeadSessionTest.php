@@ -111,7 +111,9 @@ final class DeadSessionTest extends TestCase
         });
         $this->ssh2->method('sftpStreamUri')->willReturnCallback($this->uri(...));
         $this->ssh2->method('sftpRealpath')->willReturnCallback(
-            fn(object $h, string $p): string|false => $this->answers($h, 'sftpRealpath', $p) ? '/' : false,
+            fn(object $h, string $p): string|false => $this->answers($h, 'sftpRealpath', $p)
+                ? $this->fixture->sftpRealpath($p)
+                : false,
         );
         $this->ssh2->method('sftpStat')->willReturnCallback(function (object $h, string $p): array|false {
             if (! $this->answers($h, 'sftpStat', $p) || isset($this->unstatable[$p])) {
@@ -120,9 +122,8 @@ final class DeadSessionTest extends TestCase
             if ($p === '/' && $this->serverDeniesRootStat) {
                 return false;
             }
-            clearstatcache();
 
-            return @stat($this->fixture->rootDir . $p);
+            return $this->fixture->sftpStat($p);
         });
         $this->ssh2->method('sftpRename')->willReturnCallback(function (object $h, string $from, string $to): bool {
             if (! $this->answers($h, 'sftpRename', $from)) {
@@ -459,6 +460,33 @@ final class DeadSessionTest extends TestCase
         $entries = $this->entries($this->client()->walk('/links', SymlinkPolicy::Follow), $afterFirst);
 
         self::assertSame($expected, $entries);
+        self::assertSame(2, $this->sessions);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function realpathsOfAFollowedWalk(): iterable
+    {
+        yield "the root's" => ['/links'];
+        yield "a link's" => ['/links/sub'];
+    }
+
+    #[DataProvider('realpathsOfAFollowedWalk')]
+    public function testWalkFollowAsksRealpathAgainOnTheNewSession(string $path): void
+    {
+        $this->fixture->writeRemote('/target/x.txt', 'x');
+        mkdir($this->fixture->rootDir . '/links');
+        symlink($this->fixture->rootDir . '/links', $this->fixture->rootDir . '/links/self');
+        symlink($this->fixture->rootDir . '/target', $this->fixture->rootDir . '/links/sub');
+        $this->dropAt('sftpRealpath', $path);
+
+        $entries = $this->entries($this->client()->walk('/links', SymlinkPolicy::Follow));
+
+        self::assertSame([
+            '/links/sub/x.txt' => [EntryType::File, 1],
+            '/links/sub' => [EntryType::Directory, null],
+        ], $entries);
         self::assertSame(2, $this->sessions);
     }
 
@@ -1261,6 +1289,7 @@ final class DeadSessionTest extends TestCase
                 $this->dropSession();
             }
             $entries[$entry->path] = [$entry->type, $entry->size];
+            self::assertLessThan(200, \count($entries), 'the walk does not end');
         }
 
         return $entries;

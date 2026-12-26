@@ -544,13 +544,18 @@ best-effort download records the entries it could not reach in
 cycle detection (`(dev, ino)` tracking). On the download side, remote
 symlink-follow is documented as a deferred feature — the entry is
 recorded in `skipped` with a notice log line.
+`walk()` with `Follow` does enter symlinked directories, and leaves out a
+link to a directory it is inside already, which it tells by the path the
+server resolves the link to (`REALPATH`). A server that does not resolve
+links there gets them listed as `EntryType::Symlink`, not entered.
 
 > **Verified by Behat:**
 > [`directory-ops.feature`](tests/functional/features/directory-ops.feature)
 > (nested round-trip + tree removal),
 > [`fault-injection.feature`](tests/functional/features/fault-injection.feature)
 > (`downloadDirectory()` and `uploadDirectory()` on a session that dropped),
-> [`readme.feature → walk() yields nested entries in post-order`](tests/functional/features/readme.feature).
+> [`readme.feature → walk() yields nested entries in post-order`](tests/functional/features/readme.feature),
+> [`readme.feature → walk() with SymlinkPolicy::Follow enters symlinked directories and ends at a cycle`](tests/functional/features/readme.feature).
 > **Unit tests:** [`DirectoryOperationsTest`](tests/unit/DirectoryOperationsTest.php),
 > [`Directory/DirectoryPolicyTest`](tests/unit/Directory/DirectoryPolicyTest.php) (ConflictPolicy / SymlinkPolicy / best-effort),
 > [`DeadSessionTest`](tests/unit/DeadSessionTest.php) (a session that drops between two entries).

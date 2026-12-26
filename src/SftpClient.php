@@ -1914,20 +1914,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     public function walk(string $remoteDir, SymlinkPolicy $symlinks = SymlinkPolicy::Skip): iterable
     {
         PathValidator::validateRemotePath($remoteDir);
-        $sftp = $this->requireSftp(); // surface "not connected" before the generator runs
+        $this->requireSftp(); // surface "not connected" before the generator runs
 
-        $visited = [];
-        // Seed the cycle detector with the root dir's inode so a symlink
-        // pointing back at the walk's starting point trips the visited
-        // check on the first descent attempt rather than re-entering.
-        if ($symlinks === SymlinkPolicy::Follow) {
-            $rootStat = $this->ssh2->sftpStat($sftp, rtrim($remoteDir, '/'));
-            if ($rootStat !== false && isset($rootStat['dev'], $rootStat['ino'])) {
-                $visited[$rootStat['dev'] . ':' . $rootStat['ino']] = true;
-            }
-        }
-
-        return $this->walkInternal($remoteDir, $symlinks, $visited);
+        return $this->walkInternal($remoteDir, $symlinks, []);
     }
 
     /**
@@ -2305,21 +2294,27 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * generator semantics don't defer the "no connection" check to the
      * first iteration step.
      *
-     * Under {@see SymlinkPolicy::Follow}, the `$visited` inode set is
-     * shared across the whole walk (by reference) so a symlink that
-     * cycles back to an ancestor directory is dropped on the second
-     * visit rather than re-entered.
+     * Under {@see SymlinkPolicy::Follow}, `$inside` holds the directories
+     * the walk is inside, as the server resolves them, the current one
+     * last. A link to one of them is a cycle. Any other link to a directory
+     * is entered, also when the walk has been in that directory before.
      *
      * Every read goes through {@see retryRead()} on its own, so a session
      * that drops between two entries is revived and the walk goes on with
      * the entry it had reached.
      *
-     * @param array<string, true> $visited Inode-set keyed by `dev:ino`.
+     * @param list<string> $inside empty for `$remoteDir` of the walk() call
      *
      * @return \Generator<RemoteEntry>
      */
-    private function walkInternal(string $remoteDir, SymlinkPolicy $symlinks, array &$visited): \Generator
+    private function walkInternal(string $remoteDir, SymlinkPolicy $symlinks, array $inside): \Generator
     {
+        // Resolved inside the generator, so that a dropped session is retried.
+        if ($inside === [] && $symlinks === SymlinkPolicy::Follow) {
+            $root = $this->retryRead('walk', fn(): ?string => $this->resolveRemote($remoteDir));
+            $inside = [$root ?? rtrim($remoteDir, '/')];
+        }
+        $current = $inside === [] ? '' : $inside[\count($inside) - 1];
         $remoteDir = rtrim($remoteDir, '/');
 
         foreach ($this->retryRead('walk', fn(): array => $this->getFileList($remoteDir)) as $name) {
@@ -2346,30 +2341,26 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 };
 
                 if ($targetType === EntryType::Directory) {
-                    // Inode cycle detection. sftpStat returns POSIX
-                    // dev+ino on every server we ship against; absence
-                    // is treated as "stat lied to us" — fall back to
-                    // skipping rather than re-entering and risking
-                    // unbounded recursion.
-                    if (isset($targetStat['dev'], $targetStat['ino'])) {
-                        $key = $targetStat['dev'] . ':' . $targetStat['ino'];
-                        if (isset($visited[$key])) {
-                            $this->log('debug', 'SFTP walk skipped symlink cycle', [
-                                'remote' => $path,
-                            ]);
+                    $target = $this->retryRead('walk', fn(): ?string => $this->resolveRemote($path));
+                    // No link resolves to itself: a server that answers so
+                    // does not resolve links, and cycles would go unseen.
+                    if ($target === null || $target === $current . '/' . $name) {
+                        $this->log('notice', 'SFTP walk could not resolve symlink, not followed', [
+                            'remote' => $path,
+                        ]);
+                        yield new RemoteEntry($path, EntryType::Symlink, null);
 
-                            continue;
-                        }
-                        $visited[$key] = true;
-                    } else {
-                        $this->log('debug', 'SFTP walk skipped symlink with unreadable inode', [
+                        continue;
+                    }
+                    if (\in_array($target, $inside, true)) {
+                        $this->log('debug', 'SFTP walk skipped symlink cycle', [
                             'remote' => $path,
                         ]);
 
                         continue;
                     }
 
-                    yield from $this->walkInternal($path, $symlinks, $visited);
+                    yield from $this->walkInternal($path, $symlinks, [...$inside, $target]);
                     yield new RemoteEntry($path, EntryType::Directory, null);
 
                     continue;
@@ -2393,7 +2384,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             // Skip mode, files yielded with size, everything else yielded
             // with no size.
             if ($type === EntryType::Directory) {
-                yield from $this->walkInternal($path, $symlinks, $visited);
+                yield from $this->walkInternal($path, $symlinks, [...$inside, $current . '/' . $name]);
                 yield new RemoteEntry($path, EntryType::Directory, null);
 
                 continue;
@@ -2696,6 +2687,25 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         }
 
         return $stat;
+    }
+
+    /**
+     * The path the server resolves `$remotePath` to (SFTP REALPATH), without
+     * a trailing slash, so `''` for `/`. null when a live server gives none.
+     *
+     * @throws ConnectionException the session is dead, or there is none
+     */
+    private function resolveRemote(string $remotePath): ?string
+    {
+        $resolved = $this->ssh2->sftpRealpath($this->requireSftp(), $remotePath);
+        // ext-ssh2 1.4.1 can answer '' rather than false to a refused request.
+        if ($resolved === false || ! str_starts_with($resolved, '/')) {
+            $this->assertSessionAlive();
+
+            return null;
+        }
+
+        return rtrim($resolved, '/');
     }
 
     /**
