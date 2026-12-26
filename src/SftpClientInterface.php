@@ -361,7 +361,7 @@ interface SftpClientInterface
      *
      * @throws TransferException
      * @throws ConnectionException the session was found dropped at the size check or at the
-     *     final rename and was not restored, or the server did not report the login directory a relative path needs
+     *     first rename and was not restored, or the server did not report the login directory a relative path needs
      */
     public function upload(
         string $localFilePath,
@@ -389,7 +389,7 @@ interface SftpClientInterface
      * @throws ConfigurationException negative offset, offset beyond the local file or beyond the
      *     partial, or a partial longer than the local file
      * @throws ConnectionException the session was found dropped at the size check or at the
-     *     final rename and was not restored, or the server did not report the login directory a relative path needs
+     *     first rename and was not restored, or the server did not report the login directory a relative path needs
      */
     public function resumeUpload(
         string $localFilePath,
@@ -417,7 +417,7 @@ interface SftpClientInterface
      * @param resource $stream
      * @throws TransferException stream copy / open / rename failed
      * @throws ConfigurationException $stream is not a resource, expectedSize mismatch
-     * @throws ConnectionException the session was found dropped at the final rename and was
+     * @throws ConnectionException the session was found dropped at the first rename and was
      *     not restored, or the server did not report the login directory a relative path needs
      */
     public function uploadStream(

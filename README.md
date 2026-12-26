@@ -371,10 +371,12 @@ Behaviour:
   On success the partial is renamed onto the final path. **On failure
   the partial is preserved** so the next call can pick up where this
   one left off — opposite of atomic upload, which unlinks the partial.
-  With an offset above 0, detected or given, the partial must hold at
-  least that many bytes and no more than the local file, or the call
-  throws `ConfigurationException` before it sends anything; `offset: 0`
-  uploads the whole file again.
+  With an offset above 0, detected or given, a partial that is shorter
+  than the offset or longer than the local file is refused with
+  `ConfigurationException` before anything is sent; `offset: 0` uploads
+  the whole file again. An offset past the end of the local file is
+  refused the same way. Any other given offset above 0 without a partial
+  is a `TransferException`, after the retries.
 - `resumeDownload` appends to the local file; if the local size and the
   offset both equal the remote size, it's a clean no-op. An explicit
   `offset:` needs a local file of at least that size, and the file is cut
