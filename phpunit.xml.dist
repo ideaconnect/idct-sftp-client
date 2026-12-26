@@ -16,7 +16,10 @@
       <file>src/Ssh2/Ssh2Functions.php</file>
     </exclude>
   </source>
-  <coverage pathCoverage="true">
+  <!-- Path coverage is off here and asked for with PHPUnit's path-coverage
+       option: it makes the suite about 25 times slower, and Infection then
+       skips mutants. -->
+  <coverage>
     <report>
       <clover outputFile="build/coverage/clover.xml"/>
       <html outputDirectory="build/coverage/html"/>
