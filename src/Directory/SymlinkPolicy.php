@@ -26,8 +26,10 @@ enum SymlinkPolicy
     /**
      * What is followed depends on the call:
      * - `uploadDirectory()` uploads a link's target: a file's contents, or
-     *   a directory's tree. It enters each directory once per call, told
-     *   by `(dev, ino)`; one it meets again is recorded in `skipped`.
+     *   a directory's tree. A directory that two paths lead to is uploaded
+     *   under both. One the upload is inside already, told by `(dev, ino)`,
+     *   is a cycle: it is left out and recorded in `skipped` with
+     *   ` (cycle)` after its path.
      * - `downloadDirectory()` does not follow links. It records them in
      *   `skipped`.
      * - `walk()` yields a link to a file as that file, and enters a link to

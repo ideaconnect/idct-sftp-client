@@ -9,10 +9,11 @@ namespace IDCT\Networking\Ssh\Directory;
  * {@see \IDCT\Networking\Ssh\SftpClient::uploadDirectory()}.
  *
  * `skipped` lists the local paths that were intentionally not transferred:
- * symlinks under `SymlinkPolicy::Skip` (the default), link cycles under
- * `SymlinkPolicy::Follow` (the path ends with ` (cycle)`) and the files that
- * `ConflictPolicy::Skip` kept. Each path is built on `$localDir` as given, so
- * a relative `$localDir` gives relative paths.
+ * symlinks under `SymlinkPolicy::Skip` (the default), cycles under
+ * `SymlinkPolicy::Follow` (a directory the upload was inside already; the
+ * path ends with ` (cycle)`) and the files that `ConflictPolicy::Skip` kept.
+ * Each path is built on `$localDir` as given, so a relative `$localDir` gives
+ * relative paths.
  */
 final readonly class UploadResult
 {

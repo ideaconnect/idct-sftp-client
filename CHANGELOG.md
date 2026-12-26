@@ -403,6 +403,27 @@
   - `removeDirectoryTree('/')` still throws `InvalidPathException` and
     deletes nothing.
 
+* `uploadDirectory()` with `SymlinkPolicy::Follow` uploads a directory
+  under every path that leads to it (#76). It entered each local directory
+  once per call: of a directory and a link to it, only the one the disk
+  listed first was uploaded. The other was recorded in `skipped` as a
+  cycle, which it was not, and a real directory could be missing on the
+  server while its files were there under the link's name.
+  - Who sees a change: callers of `uploadDirectory()` with `Follow` on a
+    tree in which two paths lead to one directory, such as `releases/1`
+    and a link `current` to it, or two links to one directory. More files
+    are sent, and `filesTransferred` and `bytesTransferred` count a file
+    once for each path.
+  - Look before you upgrade if the server has a link of its own under one
+    of these names, such as `current` to an older release: the files now
+    go through it and replace those in the directory it points to.
+    `ConflictPolicy::Skip` and `Fail` keep them.
+  - A directory the upload is inside already is still left out and
+    recorded with ` (cycle)`.
+  - Directories that link to each other are uploaded once for every path
+    that leads to them: 6 directories that hold one file each and link to
+    the other 5 give 1956 files, where 1.0.2 sent 6.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`

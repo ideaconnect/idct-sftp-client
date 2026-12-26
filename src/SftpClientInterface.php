@@ -524,8 +524,11 @@ interface SftpClientInterface
      *        {@see RemoteFilesystemException}).
      * @param SymlinkPolicy $symlinks Whether to follow local symlinks.
      *        `Skip` (default) records each symlink in
-     *        {@see UploadResult::$skipped}; `Follow` resolves the target
-     *        with inode-set cycle detection.
+     *        {@see UploadResult::$skipped}. `Follow` uploads what each link
+     *        leads to, under the link's path, so a directory that two paths
+     *        lead to is uploaded under both. A directory the upload is
+     *        inside already is a cycle: it is left out and recorded in
+     *        `skipped` with ` (cycle)` after its path.
      * @param bool $bestEffort When `true`, per-file failures are collected
      *        into {@see UploadResult::$failures} instead of aborting the
      *        whole operation. Default `false` matches the historical

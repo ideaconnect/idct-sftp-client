@@ -548,9 +548,12 @@ When the retry policy gives up they throw `ConnectionException`; a
 best-effort download records the entries it could not reach in
 `failures`, never in `skipped`.
 
-`SymlinkPolicy::Follow` is supported on the upload side with inode-set
-cycle detection (`(dev, ino)` tracking). On the download side, remote
-symlink-follow is documented as a deferred feature — the entry is
+`SymlinkPolicy::Follow` on the upload side sends what each link leads to,
+under the link's path. A directory that two paths lead to, such as
+`releases/1` and a link `current` to it, is uploaded under both. One the
+upload is inside already is a cycle (`(dev, ino)` tracking): it is left out
+and listed in `skipped` with ` (cycle)` after its path. On the download side,
+remote symlink-follow is documented as a deferred feature — the entry is
 recorded in `skipped` with a notice log line.
 `walk()` with `Follow` does enter symlinked directories, and leaves out a
 link to a directory it is inside already, which it tells by the path the
