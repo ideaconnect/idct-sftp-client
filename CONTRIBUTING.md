@@ -27,7 +27,9 @@ You need:
 - PHP 8.2 or newer with `ext-ssh2` (1.4+) loaded
 - Composer 2.x
 - Docker + docker-compose (for the functional / Behat suite)
-- Optional: Xdebug for coverage and mutation testing
+- Optional: Xdebug for coverage and mutation testing (mutation testing
+  needs Xdebug, not PCOV: Infection caps a mutant's memory only when it
+  has unloaded Xdebug itself)
 
 Clone and install:
 
@@ -56,8 +58,8 @@ composer behat
 tests/functional/bin/down    # tear it down (and wipe the volume)
 ```
 
-Coverage gate is enforced at 100% line coverage. Mutation gate is 85%
-MSI / 85% Covered MSI. Both run in CI.
+Coverage gate is enforced at 100% line coverage. The mutation gates (MSI
+and Covered MSI) are set in `infection.json5`. Both run in CI.
 
 ## Conventions
 

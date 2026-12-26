@@ -67,7 +67,7 @@ Walk every file in `src/` against the checks below. ~40 files; budget
 ### Dead / under-exercised code
 - [ ] Method coverage is 83.74% — find the ~20 untested public/protected
   methods and either cover them or delete. Start:
-  `XDEBUG_MODE=coverage composer test`, then walk
+  `XDEBUG_MODE=coverage composer test -- --path-coverage`, then walk
   `build/coverage/html/`.
 - [ ] Class coverage is 56.25% — eight untested classes. For each:
   test, justify (e.g., value object exercised transitively), or delete.
@@ -344,7 +344,7 @@ composer cs                             # PHP-CS-Fixer dry-run
 vendor/bin/psalm                        # if installed
 
 # Coverage + mutation
-XDEBUG_MODE=coverage composer test      # PHPUnit + clover + HTML
+XDEBUG_MODE=coverage composer test -- --path-coverage  # PHPUnit + clover + HTML
 composer infection                      # mutation score
 
 # Functional
@@ -397,8 +397,7 @@ The review pass is complete when:
 - **Nice** findings bundled into one polish PR.
 - PHPStan max clean, line coverage stays at 100%, branch coverage
   ≥ 95% (revised from an earlier ≥ 97% target — see note below),
-  mutation MSI ≥ 88 / covered-MSI ≥ 90 (calibrated 2–3 pp under
-  the new baseline after fixes).
+  mutation MSI and covered-MSI pass the gates in `infection.json5`.
 
 > **Branch coverage target note:** the earlier ≥ 97% target was
 > aspirational. Empirically, Xdebug counts pathological "branches"
