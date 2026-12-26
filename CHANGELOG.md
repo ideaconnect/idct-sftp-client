@@ -300,10 +300,11 @@
       `resumeDownload()` itself; the cost is the hash (with
       `RedownloadRemoteHasher`, a download into a temporary file).
   - Everyone, hasher or not: an empty remote file now creates the
-    missing local file. It also fails where a non-empty file already
-    did: a directory as the local path is a `TransferException`, and so
-    is a target without a size, such as `php://output`, with the size
-    check on. Both used to return normally.
+    missing local file. A local path where that is not possible is a
+    `TransferException`, as it already was for a non-empty file: a
+    directory, or a path whose folder is missing or not writable. So is
+    a target without a size, such as `php://output`, with the size check
+    on or a hasher installed. All of these used to return normally.
 
 * `resumeUpload()` with an offset above 0 checks the open partial before
   it writes (#58). An offset beyond the partial's end left zero bytes in
