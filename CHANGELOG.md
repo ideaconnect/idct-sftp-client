@@ -358,6 +358,34 @@
   - The cost is one more request for each file that is not there yet under
     `Skip` and `Fail`, and for each directory that is created.
 
+* `walk()` with `SymlinkPolicy::Follow` enters symlinked directories (#62).
+  Its cycle check needed the device and inode number of a link's target,
+  which SFTP does not transmit. Every link to a directory was left out
+  with everything behind it, and only a `debug` record said so. The client
+  now asks the server for the path the link resolves to (`REALPATH`).
+  - Who sees a change: callers of `walk()` with `Follow` on a tree that
+    holds a link to a directory. The link is now a `Directory` entry and
+    its contents are listed under the link's path. That includes links
+    that lead out of `$remoteDir`, and each of several links to one
+    directory.
+  - A link to a directory the walk is already inside is a cycle. It is
+    left out and logged at `debug`.
+  - A link to a directory that cannot be listed ends the walk with
+    `RemoteFilesystemException`, as a real directory like that does. 1.0.2
+    left the link out.
+  - Some servers do not resolve links when they answer `REALPATH` (Go's
+    `pkg/sftp` is one). There the link is listed as `EntryType::Symlink`
+    and not entered, with a `notice` record.
+  - Directories that link to each other are listed once for every path
+    that leads to them: 6 directories that hold one file each and link to
+    the other 5 give 3912 entries.
+  - A server that refuses every `REALPATH` request ends the walk with
+    `ConnectionException`, also on a tree with no links: the client uses
+    that request to check that the session is alive. 1.0.2 walked such a
+    tree.
+  - The cost is one request per link to a directory, besides listing what
+    is behind it.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`
