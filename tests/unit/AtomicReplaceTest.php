@@ -6,10 +6,14 @@ namespace IDCT\Networking\Ssh\Tests;
 
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Checksum\RemoteHasherInterface;
 use IDCT\Networking\Ssh\Directory\ConflictPolicy;
+use IDCT\Networking\Ssh\Directory\DirectoryFailure;
 use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
 use IDCT\Networking\Ssh\Directory\UploadResult;
+use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\TransferException;
+use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
 use IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
@@ -23,7 +27,8 @@ use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Atomic uploads onto a path that already holds a file (#34).
+ * Atomic uploads onto a path that already holds a file (#34), or gets one
+ * while the upload runs (#64).
  *
  * The adapter double behaves like OpenSSH's sftp-server: a rename onto
  * an existing target is refused, any other rename moves the entry in
@@ -40,8 +45,10 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(Credentials::class)]
 #[UsesClass(ExponentialBackoffRetryPolicy::class)]
 #[UsesClass(ConflictPolicy::class)]
+#[UsesClass(DirectoryFailure::class)]
 #[UsesClass(SymlinkPolicy::class)]
 #[UsesClass(UploadResult::class)]
+#[UsesClass(RemoteFilesystemException::class)]
 #[UsesClass(TransferException::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Exception\SshException::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Path\PathValidator::class)]
@@ -71,6 +78,9 @@ final class AtomicReplaceTest extends TestCase
     /** @var list<array{string, string}> every rename the client asked for */
     private array $renames = [];
 
+    /** @var (\Closure(string): void)|null gets the target of the first rename, before the double answers it */
+    private ?\Closure $atFirstRename = null;
+
     /** @var list<string> every path the client stat()ed */
     private array $stats = [];
 
@@ -95,6 +105,10 @@ final class AtomicReplaceTest extends TestCase
         });
         $this->ssh2->method('sftpRename')->willReturnCallback(function (mixed $h, string $from, string $to): bool {
             $this->renames[] = [$from, $to];
+            if ($this->atFirstRename !== null) {
+                [$then, $this->atFirstRename] = [$this->atFirstRename, null];
+                $then($to);
+            }
             foreach ($this->refusals as $refuse) {
                 if ($refuse($from, $to)) {
                     return false;
@@ -344,7 +358,339 @@ final class AtomicReplaceTest extends TestCase
         self::assertSame(['.', '..', 'a.txt', 'b.txt'], $names);
     }
 
+    /**
+     * When another client creates its file (at the first `progress` of our
+     * upload, or at the rename that ends it) and `bestEffort`.
+     *
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function lateFiles(): iterable
+    {
+        foreach (['during the copy' => 'progress', 'at the rename' => 'rename'] as $name => $when) {
+            yield $name => [$when, false];
+            yield $name . ', best effort' => [$when, true];
+        }
+    }
+
+    #[DataProvider('lateFiles')]
+    public function testUploadDirectorySkipKeepsAFileThatAppearsDuringItsUpload(string $when, bool $bestEffort): void
+    {
+        $local = $this->localTree('dest.bin');
+        $events = new RecordingProgressListener();
+
+        $result = $this->client()->uploadDirectory(
+            $local,
+            '/uploads',
+            progress: $this->appearing($when, $this->otherClientWrites(...), $events),
+            onConflict: ConflictPolicy::Skip,
+            bestEffort: $bestEffort,
+        );
+
+        self::assertSame([$local . '/dest.bin'], $result->skipped);
+        self::assertSame([], $result->failures);
+        self::assertSame(0, $result->filesTransferred);
+        self::assertSame(0, $result->bytesTransferred);
+        $this->assertTheOtherFileWasKept($events);
+    }
+
+    #[DataProvider('lateFiles')]
+    public function testUploadDirectoryFailRefusesAFileThatAppearsDuringItsUpload(string $when, bool $bestEffort): void
+    {
+        $local = $this->localTree('dest.bin');
+        $events = new RecordingProgressListener();
+        $listener = $this->appearing($when, $this->otherClientWrites(...), $events);
+        $upload = fn(): UploadResult => $this->client()->uploadDirectory(
+            $local,
+            '/uploads',
+            progress: $listener,
+            onConflict: ConflictPolicy::Fail,
+            bestEffort: $bestEffort,
+        );
+        $message = 'uploadDirectory(): refusing to overwrite existing remote file ' . self::FINAL
+            . ' (ConflictPolicy::Fail)';
+
+        if ($bestEffort) {
+            $result = $upload();
+            self::assertEquals(
+                [new DirectoryFailure($local . '/dest.bin', $message, RemoteFilesystemException::class)],
+                $result->failures,
+            );
+            self::assertSame([], $result->skipped);
+            self::assertSame(0, $result->filesTransferred);
+            self::assertSame(0, $result->bytesTransferred);
+        } else {
+            try {
+                $upload();
+                self::fail('expected a RemoteFilesystemException');
+            } catch (RemoteFilesystemException $e) {
+                self::assertSame($message, $e->getMessage());
+            }
+        }
+        $this->assertTheOtherFileWasKept($events);
+    }
+
+    #[DataProvider('lateFiles')]
+    public function testUploadDirectoryOverwriteReplacesAFileThatAppearsDuringItsUpload(
+        string $when,
+        bool $bestEffort,
+    ): void {
+        $local = $this->localTree('dest.bin');
+        $events = new RecordingProgressListener();
+
+        $result = $this->client()->uploadDirectory(
+            $local,
+            '/uploads',
+            progress: $this->appearing($when, $this->otherClientWrites(...), $events),
+            bestEffort: $bestEffort,
+        );
+
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame([], $result->failures);
+        self::assertSame('OURS', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+        self::assertSame(['started', 'progress', 'completed'], $events->eventNames());
+    }
+
+    public function testUploadDirectorySkipSendsTheOtherFilesAfterALateOne(): void
+    {
+        $names = ['1.txt', '2.txt', '3.txt'];
+        $local = $this->localTree(...$names);
+        // Whichever file is met first: the target of the first rename.
+        $this->atFirstRename = fn(string $to) => $this->fixture->writeRemote($to, 'OTHER');
+
+        $result = $this->client()->uploadDirectory($local, '/uploads', onConflict: ConflictPolicy::Skip);
+
+        $late = basename($this->renames[0][1]);
+        self::assertSame([$local . '/' . $late], $result->skipped);
+        self::assertSame(2, $result->filesTransferred);
+        foreach ($names as $name) {
+            self::assertSame($name === $late ? 'OTHER' : 'OURS', $this->fixture->readRemote('/uploads/' . $name));
+        }
+        self::assertSame([], $this->hiddenEntries());
+    }
+
+    /**
+     * @return iterable<string, array{ConflictPolicy, string}>
+     */
+    public static function lateDirectories(): iterable
+    {
+        foreach ([ConflictPolicy::Skip, ConflictPolicy::Fail] as $policy) {
+            yield $policy->name . ', during the copy' => [$policy, 'progress'];
+            yield $policy->name . ', at the rename' => [$policy, 'rename'];
+        }
+    }
+
+    #[DataProvider('lateDirectories')]
+    public function testUploadDirectoryTakesADirectoryThatAppearsForAConflict(
+        ConflictPolicy $onConflict,
+        string $when,
+    ): void {
+        $local = $this->localTree('dest.bin');
+        $listener = $this->appearing(
+            $when,
+            fn() => $this->fixture->writeRemote(self::FINAL . '/keep.txt', 'KEEP'),
+            new RecordingProgressListener(),
+        );
+
+        try {
+            $result = $this->client()->uploadDirectory(
+                $local,
+                '/uploads',
+                progress: $listener,
+                onConflict: $onConflict,
+            );
+            self::assertSame(ConflictPolicy::Skip, $onConflict);
+            self::assertSame([$local . '/dest.bin'], $result->skipped);
+        } catch (RemoteFilesystemException $e) {
+            self::assertSame(ConflictPolicy::Fail, $onConflict);
+            self::assertStringContainsString('refusing to overwrite', $e->getMessage());
+        }
+
+        self::assertSame(['.', '..', 'keep.txt'], scandir($this->abs(self::FINAL)));
+        self::assertSame('KEEP', $this->fixture->readRemote(self::FINAL . '/keep.txt'));
+        self::assertSame([], $this->hiddenEntries());
+        self::assertCount(1, $this->renames);
+    }
+
+    /**
+     * @return iterable<string, array{ConflictPolicy}>
+     */
+    public static function policiesThatKeep(): iterable
+    {
+        yield 'Skip' => [ConflictPolicy::Skip];
+        yield 'Fail' => [ConflictPolicy::Fail];
+    }
+
+    #[DataProvider('policiesThatKeep')]
+    public function testUploadDirectoryReportsARefusedRenameOntoAMissingDestination(ConflictPolicy $onConflict): void
+    {
+        $local = $this->localTree('dest.bin');
+        $this->refuse(self::PARTIAL, self::FINAL);
+
+        $this->expectException(TransferException::class);
+        $this->expectExceptionMessage('the destination does not exist');
+        $this->client()->uploadDirectory($local, '/uploads', onConflict: $onConflict);
+    }
+
+    #[DataProvider('policiesThatKeep')]
+    public function testUploadDirectoryPassesOnARemoteFilesystemExceptionOfTheHasher(ConflictPolicy $onConflict): void
+    {
+        $local = $this->localTree('dest.bin');
+        $thrown = new RemoteFilesystemException('the hasher says no');
+        $client = $this->client()->setRemoteHasher($this->hasher(static fn(): string => throw $thrown));
+
+        try {
+            $client->uploadDirectory($local, '/uploads', onConflict: $onConflict);
+            self::fail('expected a RemoteFilesystemException');
+        } catch (RemoteFilesystemException $e) {
+            self::assertSame($thrown, $e);
+        }
+    }
+
+    public function testUploadDirectorySkipReportsALateFileOnceToAListenerThatThrows(): void
+    {
+        $local = $this->localTree('dest.bin');
+        $this->atFirstRename = $this->otherClientWrites(...);
+        $listener = new class implements ProgressListenerInterface {
+            public int $failures = 0;
+
+            public function started(string $operation, ?int $totalBytes): void {}
+
+            public function progress(int $bytesDone): void {}
+
+            public function completed(int $bytesDone): void {}
+
+            public function failed(\Throwable $e): void
+            {
+                ++$this->failures;
+
+                throw new \DomainException('the listener broke');
+            }
+        };
+
+        try {
+            $this->client()->uploadDirectory($local, '/uploads', progress: $listener, onConflict: ConflictPolicy::Skip);
+            self::fail('expected the exception of the listener');
+        } catch (\DomainException $e) {
+            self::assertSame('the listener broke', $e->getMessage());
+        }
+
+        self::assertSame(1, $listener->failures);
+        self::assertSame([], $this->hiddenEntries());
+    }
+
+    #[DataProvider('policiesThatKeep')]
+    public function testUploadDirectoryDoesNotHashAFileThatAppeared(ConflictPolicy $onConflict): void
+    {
+        $local = $this->localTree('dest.bin');
+        $this->atFirstRename = $this->otherClientWrites(...);
+        $asked = 0;
+        $client = $this->client()->setRemoteHasher($this->hasher(static function () use (&$asked): string {
+            ++$asked;
+
+            return '';
+        }));
+
+        $client->uploadDirectory($local, '/uploads', onConflict: $onConflict, bestEffort: true);
+
+        self::assertSame(0, $asked);
+        self::assertSame('OTHER', $this->fixture->readRemote(self::FINAL));
+    }
+
     // ─── helpers ───────────────────────────────────────────────────────
+
+    /** A local directory whose files hold `OURS`, and an empty /uploads on the server. */
+    private function localTree(string ...$names): string
+    {
+        $local = $this->fixture->rootDir . '/local-tree';
+        mkdir($local);
+        mkdir($this->abs('/uploads'));
+        foreach ($names as $name) {
+            file_put_contents($local . '/' . $name, 'OURS');
+        }
+
+        return $local;
+    }
+
+    private function otherClientWrites(): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OTHER');
+    }
+
+    /**
+     * A listener that records into `$events`, with `$appear` run at the first
+     * `progress` or, for `rename`, by the double at the first rename.
+     *
+     * @param \Closure(): void $appear
+     */
+    private function appearing(
+        string $when,
+        \Closure $appear,
+        RecordingProgressListener $events,
+    ): ProgressListenerInterface {
+        if ($when === 'rename') {
+            $this->atFirstRename = $appear;
+
+            return $events;
+        }
+
+        return new class ($events, $appear) implements ProgressListenerInterface {
+            public function __construct(
+                private readonly RecordingProgressListener $events,
+                private ?\Closure $appear,
+            ) {}
+
+            public function started(string $operation, ?int $totalBytes): void
+            {
+                $this->events->started($operation, $totalBytes);
+            }
+
+            public function progress(int $bytesDone): void
+            {
+                $this->events->progress($bytesDone);
+                if ($this->appear !== null) {
+                    ($this->appear)();
+                    $this->appear = null;
+                }
+            }
+
+            public function completed(int $bytesDone): void
+            {
+                $this->events->completed($bytesDone);
+            }
+
+            public function failed(\Throwable $e): void
+            {
+                $this->events->failed($e);
+            }
+        };
+    }
+
+    private function assertTheOtherFileWasKept(RecordingProgressListener $events): void
+    {
+        self::assertSame('OTHER', $this->fixture->readRemote(self::FINAL));
+        self::assertSame([], $this->hiddenEntries());
+        self::assertCount(1, $this->renames);
+        self::assertSame(['started', 'progress', 'failed'], $events->eventNames());
+    }
+
+    /** @param \Closure(): string $digest */
+    private function hasher(\Closure $digest): RemoteHasherInterface
+    {
+        return new class ($digest) implements RemoteHasherInterface {
+            public function __construct(private readonly \Closure $digest) {}
+
+            public function algorithm(): string
+            {
+                return 'sha256';
+            }
+
+            public function hash(SftpClient $client, string $remotePath): string
+            {
+                return ($this->digest)();
+            }
+        };
+    }
 
     /** Refuse every rename of a source matching `$source` onto `$target`. */
     private function refuse(string $source, string $target): void

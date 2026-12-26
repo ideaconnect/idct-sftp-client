@@ -793,6 +793,40 @@ final class DeadSessionTest extends TestCase
     }
 
     #[DataProvider('policiesThatKeep')]
+    public function testUploadDirectorySendsANewFileAgainWhenTheSessionDropsAtItsRename(
+        ConflictPolicy $onConflict,
+    ): void {
+        $this->fixture->writeRemote('/src/a.txt', 'payload');
+        $this->dropAtTheFirstRename();
+
+        $result = $this->client()->uploadDirectory($this->source(), '/dst', onConflict: $onConflict);
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame([], $result->skipped);
+        self::assertSame(1, $result->filesTransferred);
+    }
+
+    /** With atomic uploads off the retry finds the half-written file of the first attempt. */
+    #[DataProvider('policiesThatKeep')]
+    public function testUploadDirectoryFinishesItsOwnHalfWrittenFileAfterADrop(ConflictPolicy $onConflict): void
+    {
+        $this->fixture->writeRemote('/src/a.txt', 'payload');
+        $client = $this->client()->disableAtomicUploads()->setChunkSize(4);
+
+        $result = $client->uploadDirectory(
+            $this->source(),
+            '/dst',
+            progress: $this->onFirst('progress', $this->dropSession(...)),
+            onConflict: $onConflict,
+        );
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame([], $result->skipped);
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame(2, $this->sessions);
+    }
+
+    #[DataProvider('policiesThatKeep')]
     public function testUploadDirectoryThrowsAndKeepsExistingFilesWithoutARetry(ConflictPolicy $onConflict): void
     {
         [, $existing] = $this->plantUpload();
