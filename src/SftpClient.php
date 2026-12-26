@@ -819,22 +819,30 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ?string $remoteFileName = null,
         ?ProgressListenerInterface $progress = null,
     ): self {
-        $this->retry('upload', fn(): true => $this->doUpload($localFilePath, $remoteFileName, $progress));
+        $this->retry('upload', fn(): bool => $this->doUpload($localFilePath, $remoteFileName, $progress));
 
         return $this;
     }
 
     /**
-     * The actual upload body, wrapped by {@see upload()} in the retry loop.
+     * The actual upload body, which {@see upload()} and
+     * {@see uploadDirectory()} run in the retry loop.
      * Honors {@see $atomicUploads} (writes to `.partial-{uuid}`, then
      * renames onto `$finalPath`); on failure best-effort unlinks the partial
      * and rethrows so {@see retry()} can decide whether to retry.
+     *
+     * @param bool $mayReplace whether an entry that the rename finds at
+     *        `$finalPath` may be replaced
+     * @return bool false when `$mayReplace` is false and such an entry is
+     *        there: it was left alone, the partial is deleted and the
+     *        listener was told `failed()`. Only an atomic upload can tell.
      */
     private function doUpload(
         string $localFilePath,
         ?string $remoteFileName,
         ?ProgressListenerInterface $progress,
-    ): true {
+        bool $mayReplace = true,
+    ): bool {
         $sftp = $this->requireSftp();
 
         if (! is_file($localFilePath)) {
@@ -868,6 +876,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         // unknown total rather than passing a negative sentinel to the listener.
         $startedSize = $localSize === false ? null : max(0, $localSize);
         $progress?->started('upload', $startedSize);
+
+        $placed = true;
 
         try {
             $localStream = @fopen($localFilePath, 'rb');
@@ -910,11 +920,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
 
             if ($useAtomic) {
-                $this->renameIntoPlace($sftp, $writePath, $finalPath);
+                $placed = $this->renameIntoPlace($sftp, $writePath, $finalPath, $mayReplace);
             }
             // Checksum the file at its FINAL path — atomic rename means
-            // the partial path is gone by the time we get here.
-            $this->verifyRemoteHash($localFilePath, $finalPath);
+            // the partial path is gone by the time we get here. An upload
+            // that was not moved there has no file of its own to check.
+            if ($placed) {
+                $this->verifyRemoteHash($localFilePath, $finalPath);
+            }
         } catch (\Throwable $e) {
             $progress?->failed($e);
             if ($useAtomic) {
@@ -922,6 +935,16 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
 
             throw $e;
+        }
+
+        // Outside the try: a listener that throws here must not be told twice.
+        if (! $placed) {
+            $this->cleanupPartial($sftp, $writePath);
+            $progress?->failed(new RemoteFilesystemException(
+                'Did not move the upload into place at ' . $finalPath . ': the destination exists',
+            ));
+
+            return false;
         }
 
         $progress?->completed($startedSize ?? 0);
@@ -1563,7 +1586,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
     /**
      * Rename a finished partial onto `$finalPath`, replacing a regular file
-     * that is already there.
+     * that is already there, unless `$mayReplace` is false.
      *
      * A plain SFTP rename comes first and is all a new path costs. Servers
      * on SFTP version 3, OpenSSH's sftp-server among them, refuse it when
@@ -1582,16 +1605,20 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * the first rename is a {@see ConnectionException}, which is retried.
      *
      * @param resource $sftp
+     * @param bool $mayReplace whether an entry at the destination may be replaced
+     * @return bool true when the partial is at `$finalPath`; false when the
+     *        first rename was refused, something is at the destination and
+     *        `$mayReplace` is false: nothing was moved
      * @throws TransferException
      * @throws ConnectionException
      */
-    private function renameIntoPlace(mixed $sftp, string $partialPath, string $finalPath): void
+    private function renameIntoPlace(mixed $sftp, string $partialPath, string $finalPath, bool $mayReplace = true): bool
     {
         // Kept in a variable: the same call is made again below, and PHPStan
         // would otherwise carry this result over to it.
         $renamed = $this->ssh2->sftpRename($sftp, $partialPath, $finalPath);
         if ($renamed) {
-            return;
+            return true;
         }
 
         $failure = 'Could not move the upload into place at ' . $finalPath
@@ -1600,6 +1627,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $stat = $this->statRemote($finalPath);
         if ($stat === false) {
             throw new TransferException($failure . ', and the destination does not exist');
+        }
+        if (! $mayReplace) {
+            return false;
         }
         if ((($stat['mode'] ?? 0) & 0o170000) !== 0o100000) {
             throw new TransferException($failure . '; the destination is not a regular file and was left alone');
@@ -1636,6 +1666,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 'reason' => $reason,
             ]);
         }
+
+        return true;
     }
 
     /**
@@ -1923,8 +1955,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * {@inheritDoc}
      *
      * Walks the local tree top-down (so dirs land before the files
-     * inside them), `mkdir`s each subdir on the remote, and delegates
-     * per-file transfer to {@see upload()} — atomic write, retry,
+     * inside them), `mkdir`s each subdir on the remote, and sends each
+     * file the way {@see upload()} does — atomic write, retry,
      * file-size verification, and progress emission all apply per file.
      */
     public function uploadDirectory(
@@ -2084,7 +2116,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     // path rules reject becomes this entry's own
                     // failure (or a rethrow when !$bestEffort), not an
                     // abort of the whole call. $remotePath itself stays
-                    // unprefixed for the recursion; upload() applies
+                    // unprefixed for the recursion; doUpload() applies
                     // the prefix on its own, and joining twice would
                     // double it for a relative prefix.
                     $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
@@ -2117,10 +2149,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
 
             // File (or symlink-to-file under Follow): apply conflict
-            // policy first, then delegate to upload().
+            // policy first, then send it.
             try {
                 // A failed reconnect leaves no session. Without this check,
-                // upload() would wait through the whole retry policy for
+                // the upload would wait through the whole retry policy for
                 // every file that is left.
                 $this->requireSftp();
 
@@ -2129,9 +2161,17 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 // failure, not an abort of the whole call.
                 $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
                 // statRemote(): a dead session must never read as "no such
-                // file", or upload() overwrites what Skip and Fail keep.
-                if ($onConflict !== ConflictPolicy::Overwrite
-                    && $this->retryRead('uploadDirectory', fn(): array|false => $this->statRemote($prefixedPath)) !== false) {
+                // file", or the upload overwrites what Skip and Fail keep.
+                $mayReplace = $onConflict === ConflictPolicy::Overwrite;
+                $exists = ! $mayReplace
+                    && $this->retryRead('uploadDirectory', fn(): array|false => $this->statRemote($prefixedPath)) !== false;
+                // A file that appears during the upload is the same conflict.
+                // The check above stays outside the retry: a second attempt
+                // may find what the first one wrote.
+                if ($exists || ! $this->retry(
+                    'upload',
+                    fn(): bool => $this->doUpload($localPath, $remotePath, $progress, $mayReplace),
+                )) {
                     if ($onConflict === ConflictPolicy::Skip) {
                         $skipped[] = $localPath;
                         $this->log('debug', 'SFTP upload directory skipped existing', [
@@ -2148,7 +2188,6 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         . ' (ConflictPolicy::Fail)',
                     );
                 }
-                $this->upload($localPath, $remotePath, $progress);
                 $files++;
                 $bytes += max(0, (int) $info->getSize());
             } catch (\Throwable $e) {
