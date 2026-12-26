@@ -6,14 +6,17 @@ namespace IDCT\Networking\Ssh\Tests;
 
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Directory\ConflictPolicy;
 use IDCT\Networking\Ssh\Directory\DirectoryFailure;
 use IDCT\Networking\Ssh\Directory\DownloadResult;
 use IDCT\Networking\Ssh\Directory\EntryType;
 use IDCT\Networking\Ssh\Directory\RemoteEntry;
 use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
+use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\SshException;
+use IDCT\Networking\Ssh\Exception\TransferException;
 use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
@@ -28,13 +31,13 @@ use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
 /**
- * An SSH session that dies between two remote calls (#56).
+ * An SSH session that dies between two remote calls (#55, #56).
  *
  * ext-ssh2 returns the same `false` for "the server says no" and "there is
  * no server any more". A directory operation that takes the second for the
- * first leaves files out and returns normally, so these tests end the
- * session at one chosen call and check that the tree still arrives whole,
- * or that the call says what is missing.
+ * first leaves files out and returns normally, or overwrites files it was
+ * told to keep, so these tests end the session at one chosen call and check
+ * that the tree still arrives whole, or that the call says what is missing.
  *
  * Every session of the fake server has an SFTP handle with an id of its
  * own, which is also the host of its stream URIs. {@see dropSession()}
@@ -55,10 +58,11 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(EntryType::class)]
 #[UsesClass(RemoteEntry::class)]
 #[UsesClass(SymlinkPolicy::class)]
+#[UsesClass(UploadResult::class)]
 #[UsesClass(ConnectionException::class)]
 #[UsesClass(RemoteFilesystemException::class)]
 #[UsesClass(SshException::class)]
-#[UsesClass(\IDCT\Networking\Ssh\Exception\TransferException::class)]
+#[UsesClass(TransferException::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Path\PathValidator::class)]
 final class DeadSessionTest extends TestCase
 {
@@ -91,14 +95,17 @@ final class DeadSessionTest extends TestCase
     protected function setUp(): void
     {
         $this->fixture = new SftpFixture();
+        // A server does not create the parents of a file it is asked to write.
+        FakeSftpStreamWrapper::$createsParents = false;
         $this->ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
         $this->ssh2->method('connect')->willReturnCallback(
             fn(): object|false => $this->serverIsGone ? false : new \stdClass(),
         );
         $this->ssh2->method('authPassword')->willReturn(true);
-        $this->ssh2->method('sftp')->willReturnCallback(function (): object {
+        $this->ssh2->method('sftp')->willReturnCallback(function (object $session): object {
             $handle = new \stdClass();
             $handle->id = ++$this->sessions;
+            $session->id = $handle->id;
 
             return $handle;
         });
@@ -117,9 +124,27 @@ final class DeadSessionTest extends TestCase
 
             return @stat($this->fixture->rootDir . $p);
         });
-        $this->ssh2->method('sftpRename')->willReturnCallback(
-            fn(object $h, string $from, string $to): bool => $this->answers($h, 'sftpRename', $from)
-                && rename($this->fixture->rootDir . $from, $this->fixture->rootDir . $to),
+        $this->ssh2->method('sftpRename')->willReturnCallback(function (object $h, string $from, string $to): bool {
+            if (! $this->answers($h, 'sftpRename', $from)) {
+                return false;
+            }
+            clearstatcache();
+
+            // As OpenSSH's sftp-server does: an existing target is refused.
+            return ! file_exists($this->fixture->rootDir . $to)
+                && rename($this->fixture->rootDir . $from, $this->fixture->rootDir . $to);
+        });
+        $this->ssh2->method('sftpMkdir')->willReturnCallback(
+            function (object $h, string $p, int $mode, bool $recursive): bool {
+                if (! $this->answers($h, 'sftpMkdir', $p)) {
+                    return false;
+                }
+                $made = @mkdir($this->fixture->rootDir . $p, $mode, $recursive);
+
+                // The answer comes back over the same session: a drop at
+                // `sftpMkdirAnswer` loses it after the directory was made.
+                return $this->answers($h, 'sftpMkdirAnswer', $p) && $made;
+            },
         );
         $this->ssh2->method('sftpUnlink')->willReturnCallback(
             fn(object $h, string $p): bool => $this->answers($h, 'sftpUnlink', $p)
@@ -128,6 +153,11 @@ final class DeadSessionTest extends TestCase
         $this->ssh2->method('sftpRmdir')->willReturnCallback(
             fn(object $h, string $p): bool => $this->answers($h, 'sftpRmdir', $p)
                 && @rmdir($this->fixture->rootDir . $p),
+        );
+        // SCP runs on the SSH session, which carries the id of its SFTP handle.
+        $this->ssh2->method('scpRecv')->willReturnCallback(
+            fn(object $session, string $from, string $to): bool => $this->answers($session, 'scpRecv', $from)
+                && copy($this->fixture->rootDir . $from, $to),
         );
     }
 
@@ -544,6 +574,63 @@ final class DeadSessionTest extends TestCase
         self::assertSame(2, $this->sessions);
     }
 
+    // ─── uploads: a drop at the final rename ──────────────────────────
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function uploadsAtTheirRename(): iterable
+    {
+        foreach (['upload', 'uploadStream', 'resumeUpload'] as $method) {
+            yield $method . '() onto a new path' => [$method, false];
+            yield $method . '() onto an existing file' => [$method, true];
+        }
+    }
+
+    #[DataProvider('uploadsAtTheirRename')]
+    public function testUploadArrivesWhenTheSessionDropsAtTheFinalRename(string $method, bool $exists): void
+    {
+        $client = $this->client();
+
+        $this->sendWithADropAtTheRename($client, $method, $exists);
+
+        self::assertSame('payload', $this->fixture->readRemote('/x.txt'));
+        self::assertSame(2, $this->sessions);
+    }
+
+    #[DataProvider('uploadsAtTheirRename')]
+    public function testUploadThrowsOnADropAtTheFinalRenameWithoutARetry(string $method, bool $exists): void
+    {
+        $client = $this->client(new NoRetryPolicy());
+
+        try {
+            $this->sendWithADropAtTheRename($client, $method, $exists);
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame($exists ? 'old' : false, $this->fixture->readRemote('/x.txt'));
+            self::assertSame(1, $this->sessions);
+        }
+    }
+
+    public function testUploadStreamFromAPipeIsNotRetriedWhenTheSessionDropsAtTheFinalRename(): void
+    {
+        $this->fixture->writeRemote('/x.txt', 'old');
+        $pipe = popen('printf payload', 'r');
+        self::assertNotFalse($pipe);
+        $client = $this->client();
+        $this->dropAtTheFirstRename();
+
+        try {
+            $client->uploadStream($pipe, '/x.txt');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame('old', $this->fixture->readRemote('/x.txt'));
+            self::assertSame(1, $this->sessions);
+        } finally {
+            pclose($pipe);
+        }
+    }
+
     // ─── removeDirectoryTree() ────────────────────────────────────────
 
     #[DataProvider('dropsInsideTheListing')]
@@ -574,6 +661,355 @@ final class DeadSessionTest extends TestCase
         $client->removeDirectoryTree('/tree');
     }
 
+    public function testDownloadDirectoryBestEffortThrowsWhenTheSessionDroppedBeforeTheCallWithoutARetry(): void
+    {
+        $this->plantTree();
+        $client = $this->client(new NoRetryPolicy());
+        $this->dropSession();
+
+        $this->expectException(ConnectionException::class);
+        $client->downloadDirectory('/tree', $this->local(), bestEffort: true);
+    }
+
+    public function testScpDownloadReconnectsWhenTheSessionDroppedBeforeTheCall(): void
+    {
+        $this->fixture->writeRemote('/x.txt', 'payload');
+        $client = $this->client();
+        $this->dropSession();
+
+        $client->scpDownload('/x.txt', $this->fixture->rootDir . '/got.txt');
+
+        self::assertSame('payload', $this->fixture->readRemote('/got.txt'));
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testScpDownloadOfAMissingFileOnALiveSessionIsNotAConnectionProblem(): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+
+        try {
+            $client->scpDownload('/missing', $this->fixture->rootDir . '/got.txt');
+            self::fail('expected TransferException');
+        } catch (TransferException $e) {
+            self::assertStringContainsString('does not exist', $e->getMessage());
+            self::assertSame(1, $this->sessions);
+            self::assertSame([], $policy->asked);
+        }
+    }
+
+    // ─── uploadDirectory(): files that are on the server already ──────
+
+    public function testUploadDirectorySkipKeepsExistingFilesWhenTheSessionDroppedBeforeTheCall(): void
+    {
+        [$new, $existing] = $this->plantUpload();
+        $client = $this->client();
+        $this->dropSession();
+
+        $result = $client->uploadDirectory($this->source(), '/dst', onConflict: ConflictPolicy::Skip);
+
+        $this->assertKeptAndSkipped($result, $new, $existing);
+    }
+
+    public function testUploadDirectorySkipKeepsExistingFilesWhenTheSessionDropsAtAConflictCheck(): void
+    {
+        [$new, $existing] = $this->plantUpload();
+        $this->dropAt('sftpStat', '/dst/' . $existing[0]);
+
+        $result = $this->client()->uploadDirectory($this->source(), '/dst', onConflict: ConflictPolicy::Skip);
+
+        $this->assertKeptAndSkipped($result, $new, $existing);
+    }
+
+    /**
+     * The first file is the new one. With chunks of 4 bytes its first
+     * progress event comes in the middle of it.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function dropsAroundTheFirstFile(): iterable
+    {
+        yield 'inside the first file' => ['progress'];
+        yield 'after the first file' => ['completed'];
+    }
+
+    #[DataProvider('dropsAroundTheFirstFile')]
+    public function testUploadDirectorySkipKeepsExistingFilesWhenTheSessionDropsDuringATransfer(string $event): void
+    {
+        [$new, $existing] = $this->plantUpload();
+
+        $result = $this->client()->setChunkSize(4)->uploadDirectory(
+            $this->source(),
+            '/dst',
+            progress: $this->onFirst($event, $this->dropSession(...)),
+            onConflict: ConflictPolicy::Skip,
+        );
+
+        $this->assertKeptAndSkipped($result, $new, $existing);
+    }
+
+    public function testUploadDirectoryFailRefusesToOverwriteWhenTheSessionDropsAtAConflictCheck(): void
+    {
+        [, $existing] = $this->plantUpload();
+        $this->dropAt('sftpStat', '/dst/' . $existing[0]);
+        $client = $this->client();
+
+        try {
+            $client->uploadDirectory($this->source(), '/dst', onConflict: ConflictPolicy::Fail);
+            self::fail('expected RemoteFilesystemException');
+        } catch (RemoteFilesystemException $e) {
+            self::assertStringContainsString('refusing to overwrite', $e->getMessage());
+        }
+        $this->assertKept($existing);
+        self::assertSame(2, $this->sessions);
+    }
+
+    #[DataProvider('dropsAroundTheFirstFile')]
+    public function testUploadDirectoryBestEffortFailRecordsExactlyTheExistingFiles(string $event): void
+    {
+        [, $existing] = $this->plantUpload();
+
+        $result = $this->client()->setChunkSize(4)->uploadDirectory(
+            $this->source(),
+            '/dst',
+            progress: $this->onFirst($event, $this->dropSession(...)),
+            onConflict: ConflictPolicy::Fail,
+            bestEffort: true,
+        );
+
+        $this->assertKept($existing);
+        self::assertSame($this->sources($existing), $this->failedPaths($result));
+        self::assertSame(array_fill(0, 2, RemoteFilesystemException::class), $this->failureClasses($result));
+        self::assertSame(1, $result->filesTransferred);
+    }
+
+    /**
+     * @return iterable<string, array{ConflictPolicy}>
+     */
+    public static function policiesThatKeep(): iterable
+    {
+        yield 'Skip' => [ConflictPolicy::Skip];
+        yield 'Fail' => [ConflictPolicy::Fail];
+    }
+
+    #[DataProvider('policiesThatKeep')]
+    public function testUploadDirectoryThrowsAndKeepsExistingFilesWithoutARetry(ConflictPolicy $onConflict): void
+    {
+        [, $existing] = $this->plantUpload();
+        $this->dropAt('sftpStat', '/dst/' . $existing[0]);
+        $client = $this->client(new NoRetryPolicy());
+
+        try {
+            $client->uploadDirectory($this->source(), '/dst', onConflict: $onConflict);
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            $this->assertKept($existing);
+            self::assertSame(1, $this->sessions);
+        }
+    }
+
+    #[DataProvider('policiesThatKeep')]
+    public function testUploadDirectoryBestEffortListsEveryRemainingEntryWithoutARetry(ConflictPolicy $onConflict): void
+    {
+        [, $existing] = $this->plantUpload();
+
+        $result = $this->client(new NoRetryPolicy())->uploadDirectory(
+            $this->source(),
+            '/dst',
+            progress: $this->dropAfterFirstFile(),
+            onConflict: $onConflict,
+            bestEffort: true,
+        );
+
+        $this->assertKept($existing);
+        self::assertSame($this->sources($existing), $this->failedPaths($result));
+        self::assertSame(array_fill(0, 2, ConnectionException::class), $this->failureClasses($result));
+        self::assertSame([], $result->skipped);
+        self::assertSame(1, $result->filesTransferred);
+    }
+
+    public function testUploadDirectoryKeepsExistingFilesWithAtomicUploadsOff(): void
+    {
+        [$new, $existing] = $this->plantUpload();
+        $client = $this->client()->disableAtomicUploads();
+        $this->dropSession();
+
+        $result = $client->uploadDirectory(
+            $this->source(),
+            '/dst',
+            createRemoteDir: false,
+            onConflict: ConflictPolicy::Skip,
+        );
+
+        $this->assertKeptAndSkipped($result, $new, $existing);
+    }
+
+    #[DataProvider('rootStatAnswers')]
+    public function testUploadDirectorySkipSendsMissingFilesOfALiveServerWithoutAReconnect(bool $denied): void
+    {
+        $this->fixture->writeRemote('/src/a.txt', 'a');
+        $this->fixture->writeRemote('/src/sub/b.txt', 'bb');
+        $this->serverDeniesRootStat = $denied;
+        $policy = $this->countingPolicy();
+
+        $result = $this->client($policy)->uploadDirectory($this->source(), '/dst', onConflict: ConflictPolicy::Skip);
+
+        self::assertSame('a', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame('bb', $this->fixture->readRemote('/dst/sub/b.txt'));
+        self::assertSame(2, $result->filesTransferred);
+        self::assertSame([], $result->skipped);
+        self::assertSame(1, $this->sessions);
+        self::assertSame([], $policy->asked);
+    }
+
+    // ─── uploadDirectory(): directories ───────────────────────────────
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function dropsAtADirectory(): iterable
+    {
+        foreach (['a subdirectory' => '/dst/sub', '$remoteDir' => '/dst'] as $what => $path) {
+            yield $what . ', at its stat' => [$path, 'sftpStat'];
+            yield $what . ', at its mkdir' => [$path, 'sftpMkdir'];
+            yield $what . ', after a mkdir whose answer is lost' => [$path, 'sftpMkdirAnswer'];
+        }
+    }
+
+    #[DataProvider('dropsAtADirectory')]
+    public function testUploadDirectoryCreatesADirectoryAcrossADroppedSession(string $path, string $call): void
+    {
+        $this->fixture->writeRemote('/src/sub/a.txt', 'a');
+        $this->fixture->writeRemote('/src/sub/nested/b.txt', 'bb');
+        if ($path !== '/dst') {
+            mkdir($this->fixture->rootDir . '/dst');
+        }
+        $this->dropAt($call, $path);
+
+        $result = $this->client()->uploadDirectory($this->source(), '/dst');
+
+        self::assertSame('a', $this->fixture->readRemote('/dst/sub/a.txt'));
+        self::assertSame('bb', $this->fixture->readRemote('/dst/sub/nested/b.txt'));
+        self::assertSame(2, $result->filesTransferred);
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testUploadDirectoryBestEffortThrowsWhenTheRemoteDirCannotBeCheckedWithoutARetry(): void
+    {
+        $this->fixture->writeRemote('/src/a.txt', 'a');
+        $client = $this->client(new NoRetryPolicy());
+        $this->dropSession();
+
+        $this->expectException(ConnectionException::class);
+        $client->uploadDirectory($this->source(), '/dst', bestEffort: true);
+    }
+
+    /**
+     * @return iterable<string, array{ConflictPolicy}>
+     */
+    public static function policiesThatSend(): iterable
+    {
+        yield 'Overwrite' => [ConflictPolicy::Overwrite];
+        yield 'Skip' => [ConflictPolicy::Skip];
+    }
+
+    #[DataProvider('policiesThatSend')]
+    public function testUploadDirectoryBestEffortStopsAskingThePolicyWhenTheServerStaysGone(
+        ConflictPolicy $onConflict,
+    ): void {
+        [, $existing] = $this->plantUpload();
+        $policy = $this->countingPolicy();
+
+        $result = $this->client($policy)->uploadDirectory(
+            $this->source(),
+            '/dst',
+            progress: $this->dropAfterFirstFile(serverIsGone: true),
+            onConflict: $onConflict,
+            bestEffort: true,
+        );
+
+        self::assertSame($this->sources($existing), $this->failedPaths($result));
+        self::assertSame(array_fill(0, 2, ConnectionException::class), $this->failureClasses($result));
+        // Only the first of them can reconnect: the other must not wait for
+        // the policy without a session.
+        self::assertSame([1], $policy->asked);
+    }
+
+    public function testUploadDirectoryBestEffortAsksOncePerDirectoryWhenTheServerStaysGone(): void
+    {
+        foreach (['one', 'two', 'three'] as $name) {
+            mkdir($this->source() . '/' . $name, recursive: true);
+        }
+        mkdir($this->fixture->rootDir . '/dst');
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        $this->dropSession();
+        $this->serverIsGone = true;
+
+        $result = $client->uploadDirectory($this->source(), '/dst', createRemoteDir: false, bestEffort: true);
+
+        self::assertSame(array_fill(0, 3, ConnectionException::class), $this->failureClasses($result));
+        self::assertSame([1, 1, 1], $policy->asked);
+    }
+
+    public function testUploadDirectorySendsTheFilesWhenALiveServerCanNeitherStatNorCreateTheRemoteDir(): void
+    {
+        $this->fixture->writeRemote('/src/a.txt', 'a');
+        mkdir($this->fixture->rootDir . '/dst');
+        // The stat says nothing, and the mkdir is refused: it exists.
+        $this->unstatable['/dst'] = true;
+        $policy = $this->countingPolicy();
+
+        $result = $this->client($policy)->uploadDirectory($this->source(), '/dst');
+
+        self::assertSame('a', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame(1, $this->sessions);
+        self::assertSame([], $policy->asked);
+    }
+
+    public function testUploadDirectoryRefusedSubdirectoryOfALiveServerIsNotAConnectionProblem(): void
+    {
+        $this->fixture->writeRemote('/src/sub/a.txt', 'a');
+        mkdir($this->fixture->rootDir . '/dst/sub', recursive: true);
+        $this->unstatable['/dst/sub'] = true;
+        $client = $this->client();
+
+        try {
+            $client->uploadDirectory($this->source(), '/dst');
+            self::fail('expected RemoteFilesystemException');
+        } catch (RemoteFilesystemException $e) {
+            self::assertStringContainsString('unable to create remote directory /dst/sub', $e->getMessage());
+            self::assertSame(1, $this->sessions);
+        }
+    }
+
+    #[DataProvider('dropsAroundTheFirstFile')]
+    public function testUploadDirectoryOverwriteReportsADropAtAFileAsATransferProblemWithoutARetry(string $event): void
+    {
+        $this->plantUpload();
+        $client = $this->client(new NoRetryPolicy())->setChunkSize(4);
+
+        $this->expectException(TransferException::class);
+        $client->uploadDirectory($this->source(), '/dst', progress: $this->onFirst($event, $this->dropSession(...)));
+    }
+
+    public function testUploadDirectoryThrowsOnAClientThatNeverConnected(): void
+    {
+        mkdir($this->source());
+        $policy = $this->countingPolicy();
+        $client = new SftpClient(ssh2: $this->ssh2, retryPolicy: $policy);
+
+        try {
+            // Nothing to send and no $remoteDir to create: only the check at
+            // the top can notice.
+            $client->uploadDirectory($this->source(), '/dst', createRemoteDir: false, bestEffort: true);
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame([], $policy->asked);
+        }
+    }
+
     // ─── the fake server ──────────────────────────────────────────────
 
     private function client(?RetryPolicyInterface $policy = null): SftpClient
@@ -598,6 +1034,43 @@ final class DeadSessionTest extends TestCase
                 $this->dropSession();
             }
         };
+    }
+
+    /** For a partial whose name is random: {@see dropAt()} needs the path. */
+    private function dropAtTheFirstRename(): void
+    {
+        $seen = false;
+        FakeSftpStreamWrapper::$beforeCall = function (string $made) use (&$seen): void {
+            if ($made === 'sftpRename' && ! $seen) {
+                $seen = true;
+                $this->dropSession();
+            }
+        };
+    }
+
+    /** Sends `payload` to /x.txt, which holds `old` when `$exists`. */
+    private function sendWithADropAtTheRename(SftpClient $client, string $method, bool $exists): void
+    {
+        $source = $this->fixture->rootDir . '/source.txt';
+        $this->fixture->writeRemote('/source.txt', 'payload');
+        if ($exists) {
+            $this->fixture->writeRemote('/x.txt', 'old');
+        }
+        $this->dropAtTheFirstRename();
+
+        if ($method !== 'uploadStream') {
+            $client->$method($source, '/x.txt');
+
+            return;
+        }
+        $stream = fopen($source, 'rb');
+        self::assertNotFalse($stream);
+
+        try {
+            $client->uploadStream($stream, '/x.txt');
+        } finally {
+            fclose($stream);
+        }
     }
 
     private function dropAfterFirstFile(bool $serverIsGone = false): ProgressListenerInterface
@@ -702,11 +1175,78 @@ final class DeadSessionTest extends TestCase
     }
 
     /**
+     * A local directory of three files, all but one of which the server has
+     * already. DirectoryIterator gives names in disk order, so that order is
+     * read back first: the file the server lacks is the one met first.
+     *
+     * @return array{string, list<string>} the new file's name, then the existing ones in the order they are met
+     */
+    private function plantUpload(): array
+    {
+        foreach (['1.txt', '2.txt', '3.txt'] as $name) {
+            $this->fixture->writeRemote('/src/' . $name, 'LOCAL ' . $name);
+        }
+        $names = [];
+        foreach (new \DirectoryIterator($this->source()) as $info) {
+            if (! $info->isDot()) {
+                $names[] = $info->getBasename();
+            }
+        }
+        [$new, $existing] = [$names[0], \array_slice($names, 1)];
+        foreach ($existing as $name) {
+            $this->fixture->writeRemote('/dst/' . $name, 'SERVER');
+        }
+
+        return [$new, $existing];
+    }
+
+    private function source(): string
+    {
+        return $this->fixture->rootDir . '/src';
+    }
+
+    /**
+     * @param list<string> $names
+     * @return list<string> the local paths of those names, as uploadDirectory() reports them
+     */
+    private function sources(array $names): array
+    {
+        return array_map(fn(string $name): string => $this->source() . '/' . $name, $names);
+    }
+
+    /** @param list<string> $existing */
+    private function assertKept(array $existing): void
+    {
+        foreach ($existing as $name) {
+            self::assertSame('SERVER', $this->fixture->readRemote('/dst/' . $name));
+        }
+    }
+
+    /** @param list<string> $existing */
+    private function assertKeptAndSkipped(UploadResult $result, string $new, array $existing): void
+    {
+        $this->assertKept($existing);
+        self::assertSame('LOCAL ' . $new, $this->fixture->readRemote('/dst/' . $new));
+        self::assertSame($this->sources($existing), $result->skipped);
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame([], $result->failures);
+        self::assertSame(2, $this->sessions);
+    }
+
+    /**
      * @return list<string>
      */
-    private function failedPaths(DownloadResult $result): array
+    private function failedPaths(DownloadResult|UploadResult $result): array
     {
         return array_map(static fn(DirectoryFailure $f): string => $f->path, $result->failures);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function failureClasses(DownloadResult|UploadResult $result): array
+    {
+        return array_map(static fn(DirectoryFailure $f): string => $f->exceptionClass, $result->failures);
     }
 
     /**

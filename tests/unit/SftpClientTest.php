@@ -865,6 +865,7 @@ final class SftpClientTest extends TestCase
     public function testScpDownloadMissingFile(): void
     {
         $client = $this->newConnectedClient();
+        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
         $this->ssh2->method('sftpStat')->willReturn(false);
         $this->expectException(TransferException::class);
         $client->scpDownload('/nope');

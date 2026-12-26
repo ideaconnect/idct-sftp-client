@@ -1578,10 +1578,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * Every failure throws a {@see TransferException} whose message holds
      * none of {@see RetryClassifier::RETRYABLE_TRANSFER_MESSAGE_FRAGMENTS}:
      * a refused rename is the server's answer, and sending the file again
-     * does not change it.
+     * does not change it. The exception to that: a session that dropped at
+     * the first rename is a {@see ConnectionException}, which is retried.
      *
      * @param resource $sftp
      * @throws TransferException
+     * @throws ConnectionException
      */
     private function renameIntoPlace(mixed $sftp, string $partialPath, string $finalPath): void
     {
@@ -1595,7 +1597,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $failure = 'Could not move the upload into place at ' . $finalPath
             . ': rename of partial ' . $partialPath . ' failed';
 
-        $stat = $this->ssh2->sftpStat($sftp, $finalPath);
+        $stat = $this->statRemote($finalPath);
         if ($stat === false) {
             throw new TransferException($failure . ', and the destination does not exist');
         }
@@ -1706,9 +1708,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private function doScpDownload(string $remoteFilePath, ?string $localFileName): true
     {
         $session = $this->requireSession();
-        $sftp = $this->requireSftp();
 
-        if ($this->ssh2->sftpStat($sftp, $remoteFilePath) === false) {
+        if ($this->statRemote($remoteFilePath) === false) {
             throw new TransferException('Remote file does not exist or no permissions to read: ' . $remoteFilePath);
         }
 
@@ -1958,9 +1959,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $prefixedRoot = rtrim(PathValidator::joinRemote($this->remotePrefix, $remoteDir), '/');
         $remoteDir = rtrim($remoteDir, '/');
 
-        $sftp = $this->requireSftp();
-        if ($createRemoteDir && $this->ssh2->sftpStat($sftp, $prefixedRoot) === false) {
-            $this->ssh2->sftpMkdir($sftp, $prefixedRoot, 0o755, true);
+        // Throws at once on a client that never connected.
+        $this->requireSftp();
+        if ($createRemoteDir) {
+            // A refusal is not an error here: each file's upload says whether
+            // the directory is there.
+            $this->ensureRemoteDirectory($prefixedRoot, true);
         }
 
         $localRoot = rtrim($localDir, \DIRECTORY_SEPARATOR);
@@ -2044,8 +2048,6 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         array &$skipped,
         array &$failures,
     ): void {
-        $sftp = $this->requireSftp();
-
         $iter = new \DirectoryIterator($localDir);
         foreach ($iter as $info) {
             if ($info->isDot()) {
@@ -2097,8 +2099,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     // the prefix on its own, and joining twice would
                     // double it for a relative prefix.
                     $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
-                    if ($this->ssh2->sftpStat($sftp, $prefixedPath) === false
-                        && ! $this->ssh2->sftpMkdir($sftp, $prefixedPath, 0o755, false)) {
+                    if (! $this->ensureRemoteDirectory($prefixedPath, false)) {
                         throw new RemoteFilesystemException(
                             'uploadDirectory(): unable to create remote directory ' . $prefixedPath,
                         );
@@ -2129,12 +2130,19 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             // File (or symlink-to-file under Follow): apply conflict
             // policy first, then delegate to upload().
             try {
+                // A failed reconnect leaves no session. Without this check,
+                // upload() would wait through the whole retry policy for
+                // every file that is left.
+                $this->requireSftp();
+
                 // See the directory branch above: computed inside the
                 // try so that a rejected path becomes this file's own
                 // failure, not an abort of the whole call.
                 $prefixedPath = PathValidator::joinRemote($this->remotePrefix, $remotePath);
+                // statRemote(): a dead session must never read as "no such
+                // file", or upload() overwrites what Skip and Fail keep.
                 if ($onConflict !== ConflictPolicy::Overwrite
-                    && $this->ssh2->sftpStat($sftp, $prefixedPath) !== false) {
+                    && $this->retryRead('uploadDirectory', fn(): array|false => $this->statRemote($prefixedPath)) !== false) {
                     if ($onConflict === ConflictPolicy::Skip) {
                         $skipped[] = $localPath;
                         $this->log('debug', 'SFTP upload directory skipped existing', [
@@ -2161,6 +2169,27 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 $failures[] = new DirectoryFailure($localPath, $e->getMessage(), $e::class);
             }
         }
+    }
+
+    /**
+     * Create the remote directory `$path` unless something is there already.
+     * The stat and the mkdir are retried as one step, because the mkdir may
+     * have reached the server before the session dropped.
+     *
+     * @return bool false when a live server refused the mkdir
+     * @throws ConnectionException the session is dead, or there is none
+     */
+    private function ensureRemoteDirectory(string $path, bool $recursive): bool
+    {
+        return $this->retryRead('uploadDirectory', function () use ($path, $recursive): bool {
+            if ($this->statRemote($path) !== false
+                || $this->ssh2->sftpMkdir($this->requireSftp(), $path, 0o755, $recursive)) {
+                return true;
+            }
+            $this->assertSessionAlive();
+
+            return false;
+        });
     }
 
     /**
