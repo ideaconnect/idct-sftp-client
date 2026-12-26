@@ -414,6 +414,11 @@
   still matches needs to read the dry run's summary line (`N steps (N
   skipped)`, with no `undefined`), not its exit code (#52).
 
+* `composer rector` loads its configuration again. `rector.php` named
+  `SetList::EARLY_RETURN`, a constant Rector 2.9.0 removed. That set was
+  already empty in 2.7.0, the lowest release `composer.json` allows, so
+  no rule is lost (#60).
+
 ### Documentation
 
 * `CONTRIBUTING.md`'s changelog rule names a heading for each kind of
