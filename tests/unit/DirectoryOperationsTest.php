@@ -473,6 +473,42 @@ final class DirectoryOperationsTest extends TestCase
         ], $this->followed($this->newConnectedClientWithFakeFs(), '/tree'));
     }
 
+    public function testWalkListsTheServersRoot(): void
+    {
+        $this->fixture->writeRemote('/a/x.txt', 'x');
+        $client = $this->newConnectedClientWithFakeFs();
+
+        /** @var list<RemoteEntry> $entries */
+        $entries = iterator_to_array($client->walk('/'), false);
+
+        self::assertSame(
+            ['/a/x.txt', '/a'],
+            array_map(static fn(RemoteEntry $e): string => $e->path, $entries),
+        );
+    }
+
+    public function testWalkFollowListsTheServersRootAndLeavesOutLinksBackToIt(): void
+    {
+        $this->fixture->writeRemote('/a/x.txt', 'x');
+        $this->link('/a', '/a/self');
+        $this->link('/', '/a/top');
+        $asked = [];
+        $client = $this->newConnectedClientWithFakeFs(
+            sftpRealpath: function (mixed $h, string $p) use (&$asked): string|false {
+                $asked[] = $p;
+
+                return $this->fixture->sftpRealpath($p);
+            },
+        );
+
+        self::assertSame(
+            ['/a/x.txt' => EntryType::File, '/a' => EntryType::Directory],
+            $this->followed($client, '/'),
+        );
+        // OpenSSH answers an empty path with the login directory.
+        self::assertSame('/', $asked[0]);
+    }
+
     public function testWalkFollowDropsTheSlashOfARemoteDirTheServerWillNotResolve(): void
     {
         $this->fixture->writeRemote('/tree/file.txt', 'x');
@@ -815,6 +851,28 @@ final class DirectoryOperationsTest extends TestCase
         self::assertFileExists($localDest . '/x.txt');
     }
 
+    public function testDownloadDirectoryDownloadsTheServersRoot(): void
+    {
+        $this->fixture->writeRemote('/a/x.txt', 'x');
+        $this->link('/a', '/l');
+        // Outside the fixture: inside it, the destination would be part of
+        // the tree being downloaded.
+        $localDest = sys_get_temp_dir() . '/sftp-test-' . bin2hex(random_bytes(4));
+        $client = $this->newConnectedClientWithFakeFs();
+
+        try {
+            $result = $client->downloadDirectory('/', $localDest);
+
+            self::assertSame(1, $result->filesTransferred);
+            self::assertSame('x', file_get_contents($localDest . '/a/x.txt'));
+            self::assertSame(['/l'], $result->skipped);
+        } finally {
+            @unlink($localDest . '/a/x.txt');
+            @rmdir($localDest . '/a');
+            @rmdir($localDest);
+        }
+    }
+
     public function testDownloadDirectoryRejectsInvalidRemotePath(): void
     {
         $client = $this->newConnectedClientWithFakeFs();
@@ -932,6 +990,20 @@ final class DirectoryOperationsTest extends TestCase
         $this->expectException(RemoteFilesystemException::class);
         $this->expectExceptionMessage('unable to remove remote directory /tree');
         $client->removeDirectoryTree('/tree');
+    }
+
+    public function testRemoveDirectoryTreeRefusesTheServersRoot(): void
+    {
+        $this->fixture->writeRemote('/a/x.txt', 'x');
+        $client = $this->newConnectedClientWithFakeFs();
+
+        try {
+            $client->removeDirectoryTree('/');
+            self::fail('removeDirectoryTree() accepted the server\'s root');
+        } catch (InvalidPathException) {
+        }
+
+        self::assertTrue($this->fixture->remoteExists('/a/x.txt'));
     }
 
     public function testRemoveDirectoryTreeRejectsInvalidPath(): void

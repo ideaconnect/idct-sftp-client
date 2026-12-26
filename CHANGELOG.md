@@ -393,6 +393,15 @@
   - The cost is one request per link to a directory, besides listing what
     is behind it.
 
+* `walk('/')` and `downloadDirectory('/', ...)` work. Both threw
+  `InvalidPathException` ("Remote path must not be empty."), because the
+  trailing slash was trimmed off before the directory was listed (#71).
+  - Who sees a change: callers that pass `/`. In a chroot that is
+    everything the user has; without one it is the server's whole file
+    system.
+  - `removeDirectoryTree('/')` still throws `InvalidPathException` and
+    deletes nothing.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`

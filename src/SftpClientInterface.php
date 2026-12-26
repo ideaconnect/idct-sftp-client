@@ -598,6 +598,7 @@ interface SftpClientInterface
      *
      * Never retried: a session that drops ends the call.
      *
+     * @throws ConfigurationException invalid remote path, `/` included
      * @throws RemoteFilesystemException unlink or rmdir refused
      * @throws ConnectionException the session dropped while an entry was listed or classified
      */
