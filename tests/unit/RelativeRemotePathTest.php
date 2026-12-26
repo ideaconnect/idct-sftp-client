@@ -6,6 +6,8 @@ namespace IDCT\Networking\Ssh\Tests;
 
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Directory\ConflictPolicy;
+use IDCT\Networking\Ssh\Directory\DownloadResult;
 use IDCT\Networking\Ssh\Directory\EntryType;
 use IDCT\Networking\Ssh\Directory\RemoteEntry;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
@@ -42,6 +44,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(NoRetryPolicy::class)]
 #[UsesClass(ExponentialBackoffRetryPolicy::class)]
 #[UsesClass(RemoteEntry::class)]
+#[UsesClass(DownloadResult::class)]
 #[UsesClass(EntryType::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Directory\SymlinkPolicy::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Exception\ConnectionException::class)]
@@ -223,6 +226,20 @@ final class RelativeRemotePathTest extends TestCase
         self::assertSame('dir/a.txt', $entries[0]->path);
         self::assertSame(EntryType::File, $entries[0]->type);
         self::assertSame(3, $entries[0]->size);
+    }
+
+    public function testDownloadDirectoryListsWhatItSkippedUnderTheCallersPath(): void
+    {
+        $this->fixture->writeRemote('/srv/u/dir/a.txt', 'remote');
+        $this->fixture->writeRemote('/srv/u/dir/sub/b.txt', 'remote');
+        symlink('b.txt', $this->fixture->rootDir . '/srv/u/dir/sub/link');
+        $local = \dirname($this->localFile('a.txt', 'kept'));
+        $client = $this->connectedClient();
+        $this->loginDirectoryIs('/srv/u');
+
+        $result = $client->downloadDirectory('dir', $local, onConflict: ConflictPolicy::Skip);
+
+        self::assertSame(['dir/a.txt', 'dir/sub/link'], $this->sorted($result->skipped));
     }
 
     // ─── absolute paths and the login directory itself ──────────────────
