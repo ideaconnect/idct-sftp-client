@@ -344,6 +344,28 @@ final class ResumeDownloadOffsetTest extends TestCase
         self::assertSame('', file_get_contents($local));
     }
 
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function placesThatCannotBeWritten(): iterable
+    {
+        yield 'a directory' => ['/dir'];
+        yield 'a missing folder' => ['/missing/local.bin'];
+    }
+
+    #[DataProvider('placesThatCannotBeWritten')]
+    public function testAnEmptyRemoteFileFailsWhereANonEmptyOneDoes(string $local): void
+    {
+        $this->fixture->writeRemote(self::REMOTE_SOURCE, '');
+        $this->remoteSize = 0;
+        mkdir($this->fixture->rootDir . '/dir');
+
+        $this->expectException(TransferException::class);
+        $this->expectExceptionMessage('Unable to open local file for writing: ');
+
+        $this->client()->resumeDownload(self::REMOTE_SOURCE, $this->fixture->rootDir . $local);
+    }
+
     public function testOffsetZeroDownloadsADifferingFinishedFileAgain(): void
     {
         $local = $this->localFile('xxxxBBBBCCCC');
