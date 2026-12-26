@@ -91,6 +91,13 @@
   - The `getMessage()` text of a rename failure changed (it starts with
     `Could not move the upload into place at ...`); message text is not
     part of the covered surface (see [COMPATIBILITY.md](COMPATIBILITY.md)).
+  - `uploadDirectory()` with `ConflictPolicy::Skip` or `Fail` does not
+    replace a file this way (#64). When another client creates the file
+    while ours is being sent, the server refuses the rename and the file
+    is kept: `Skip` records it in `skipped`, and `Fail` reports the same
+    `RemoteFilesystemException` as for a file that was there before. 1.0.2
+    kept the file too, but both policies sent ours six times with the
+    default retry policy and then failed with `TransferException`.
 
 * Host-key pinning with `connect()`'s `expectedFingerprint` works with
   the documented defaults (#33). `connect()` passed

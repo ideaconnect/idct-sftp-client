@@ -140,6 +140,8 @@ interface SftpClientInterface
      * the backup is moved back. A directory at the destination is never
      * replaced, and a refused rename is not retried. A session that drops
      * at the first rename is not a refusal, and is retried.
+     * {@see uploadDirectory()} moves a file aside only under
+     * `ConflictPolicy::Overwrite`.
      *
      * SCP transfers are never atomic regardless of this flag — SCP is a
      * one-shot push with no rename step.
@@ -503,8 +505,8 @@ interface SftpClientInterface
 
     /**
      * Recursive directory upload. Atomic + retry + progress apply per file
-     * (each file goes through {@see upload()}). Per-file failures and skips
-     * accumulate into the returned {@see UploadResult}.
+     * (each file is sent the way {@see upload()} sends one). Per-file failures
+     * and skips accumulate into the returned {@see UploadResult}.
      *
      * `$localDir` is used as given: the local prefix does not apply to it
      * (see {@see setLocalPrefix()}).

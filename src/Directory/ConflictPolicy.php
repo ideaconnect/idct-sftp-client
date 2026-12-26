@@ -12,6 +12,15 @@ namespace IDCT\Networking\Ssh\Directory;
  * Directory entries are unaffected: pre-existing directories are always
  * reused (we mkdir if missing, otherwise descend in). Files are the
  * configurable part.
+ *
+ * `Skip` and `Fail` look for an existing file once, before the transfer of
+ * that file starts. An upload has a second guard: when another client creates
+ * the file while ours is being sent, the server refuses to rename our upload
+ * onto it, and that is the same conflict. The file is kept. There is no such
+ * guard with atomic uploads off, on a server whose rename replaces an existing
+ * file (OpenSSH's does not), or for a download. When the session drops right
+ * after the server did the rename, the retry finds our own file there and
+ * takes it for a conflict.
  */
 enum ConflictPolicy
 {

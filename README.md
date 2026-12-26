@@ -321,7 +321,8 @@ refuses to rename onto an existing file, and ext-ssh2 cannot send the
 that rename fails and the destination is a regular file, the client
 moves the old file to a hidden `.{basename}.backup-{hex}` sibling,
 renames the partial into place and deletes the backup. `upload()`,
-`uploadStream()`, `resumeUpload()` and `uploadDirectory()` all do this.
+`uploadStream()` and `resumeUpload()` all do this, and so does
+`uploadDirectory()` with its default `ConflictPolicy::Overwrite`.
 
 - The destination is missing between the two renames, but it never
   holds a half-written file. If the process or the connection dies in
@@ -533,6 +534,11 @@ mode). Per-file transfers reuse the existing `upload()` / `download()`
 so atomic writes, retries, file-size verification, and progress all
 apply on a per-file basis.
 
+`Skip` and `Fail` look for an existing remote file before each upload.
+With atomic uploads (the default) they also keep one that another client
+creates meanwhile, on a server that refuses to rename onto an existing
+file, such as OpenSSH.
+
 `downloadDirectory()` and `walk()` also retry their own remote reads
 (listings, entry types, sizes), so an SSH session that drops between two
 entries or inside a listing is revived and the tree still arrives whole.
@@ -553,7 +559,8 @@ recorded in `skipped` with a notice log line.
 > [`readme.feature → walk() yields nested entries in post-order`](tests/functional/features/readme.feature).
 > **Unit tests:** [`DirectoryOperationsTest`](tests/unit/DirectoryOperationsTest.php),
 > [`Directory/DirectoryPolicyTest`](tests/unit/Directory/DirectoryPolicyTest.php) (ConflictPolicy / SymlinkPolicy / best-effort),
-> [`DeadSessionTest`](tests/unit/DeadSessionTest.php) (a session that drops between two entries).
+> [`DeadSessionTest`](tests/unit/DeadSessionTest.php) (a session that drops between two entries),
+> [`AtomicReplaceTest`](tests/unit/AtomicReplaceTest.php) (a file that appears while `uploadDirectory()` sends ours).
 > **Runnable:** [`examples/05-upload-directory.php`](examples/05-upload-directory.php),
 > [`examples/06-walk-and-cleanup.php`](examples/06-walk-and-cleanup.php).
 
