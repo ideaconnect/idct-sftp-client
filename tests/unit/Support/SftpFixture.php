@@ -56,6 +56,36 @@ final class SftpFixture
         return file_exists($this->rootDir . '/' . ltrim($relativePath, '/'));
     }
 
+    /**
+     * What ssh2_sftp_stat() answers: these six keys and no others, as the
+     * SFTP protocol carries no device or inode number.
+     *
+     * @return array<string, int>|false
+     */
+    public function sftpStat(string $path): array|false
+    {
+        clearstatcache();
+        $stat = @stat($this->rootDir . '/' . ltrim($path, '/'));
+
+        return $stat === false
+            ? false
+            : array_intersect_key($stat, array_flip(['size', 'uid', 'gid', 'mode', 'atime', 'mtime']));
+    }
+
+    /** What OpenSSH answers to REALPATH: every link resolved, with `/` for the server's root. */
+    public function sftpRealpath(string $path): string|false
+    {
+        clearstatcache(true);
+        $root = (string) realpath($this->rootDir);
+        $resolved = realpath($root . '/' . ltrim($path, '/'));
+        if ($resolved === false) {
+            return false;
+        }
+        $below = substr($resolved, \strlen($root));
+
+        return $below === '' ? '/' : $below;
+    }
+
     private function removeDir(string $dir): void
     {
         if (! is_dir($dir)) {
@@ -70,7 +100,8 @@ final class SftpFixture
                 continue;
             }
             $path = $dir . '/' . $item;
-            is_dir($path) ? $this->removeDir($path) : @unlink($path);
+            // A link to a directory is unlinked, not emptied.
+            is_dir($path) && ! is_link($path) ? $this->removeDir($path) : @unlink($path);
         }
         @rmdir($dir);
     }

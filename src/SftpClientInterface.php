@@ -614,12 +614,19 @@ interface SftpClientInterface
      *        yields each symlink as a {@see EntryType::Symlink} entry
      *        without descending — even if the target is a directory.
      *        `Follow` resolves each symlink via `sftpStat()`: links to
-     *        files yield as {@see EntryType::File} (with size), links to
-     *        directories descend into the target with inode-set cycle
-     *        detection (a self-referential link is dropped and logged
-     *        at `debug` rather than infinite-looping), and links to
-     *        sockets / FIFOs / devices fall back to
-     *        {@see EntryType::Symlink}.
+     *        files yield as {@see EntryType::File} (with size), and links
+     *        to sockets / FIFOs / devices fall back to
+     *        {@see EntryType::Symlink}. A link to a directory is entered:
+     *        its contents are listed under the link's path, then the link
+     *        as {@see EntryType::Directory}. That includes a link that
+     *        leads out of `$remoteDir`, and each of several links to one
+     *        directory. Only a link to a directory the walk is inside is a
+     *        cycle: it is left out and logged at `debug`. The walk learns
+     *        where a link leads from the server (`REALPATH`); one that does
+     *        not resolve links there gets each link to a directory as
+     *        {@see EntryType::Symlink}, not entered, with a `notice`
+     *        record. A linked directory that cannot be listed ends the
+     *        walk, as any other does.
      *
      * @return iterable<RemoteEntry>
      * @throws RemoteFilesystemException

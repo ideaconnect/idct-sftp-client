@@ -9,6 +9,7 @@ use IDCT\Networking\Ssh\Auth\Credentials;
 use IDCT\Networking\Ssh\Directory\DownloadResult;
 use IDCT\Networking\Ssh\Directory\EntryType;
 use IDCT\Networking\Ssh\Directory\RemoteEntry;
+use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
 use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\InvalidPathException;
@@ -16,8 +17,11 @@ use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
+use IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -241,12 +245,9 @@ final class DirectoryOperationsTest extends TestCase
     public function testWalkFollowDetectsIndirectCycleThroughChildLink(): void
     {
         // Indirect cycle: /tree contains a regular subdir A; A contains a
-        // symlink "back" pointing at /tree. The cycle detector seeds
-        // visited with /tree's inode at the start of walk(), so when A's
-        // "back" symlink resolves to /tree we trip the visited check.
-        // This case proves the seeding is what catches non-self cycles —
-        // a "skip every symlink target whose inode equals the CURRENT
-        // dir's" implementation would miss this.
+        // symlink "back" pointing at /tree. The walk is inside /tree when
+        // it meets "back", so it is a cycle although /tree is not the
+        // directory that holds the link.
         $this->fixture->writeRemote('/tree/A/inside.txt', 'a');
         symlink(
             $this->fixture->rootDir . '/tree',
@@ -273,37 +274,229 @@ final class DirectoryOperationsTest extends TestCase
         );
     }
 
-    public function testWalkFollowDetectsCycleNestedDeepInSubtree(): void
+    public function testWalkFollowLeavesOutALinkToItsOwnDirectory(): void
     {
-        // Cycle within a subtree, not pointing at the walk root:
-        //   /tree/A/B/loop -> /tree/A/B
-        // The visited set seeds /tree (the root) but not /tree/A/B; the
-        // self-cycle on /tree/A/B is detected when the second descent
-        // through the symlink finds /tree/A/B's inode already in visited
-        // (the first descent added it). Without cycle detection this
-        // would recurse without bound; the test would time out or PHP's
-        // recursion limit would blow.
         $this->fixture->writeRemote('/tree/A/B/leaf.txt', 'leaf');
-        symlink(
-            $this->fixture->rootDir . '/tree/A/B',
-            $this->fixture->rootDir . '/tree/A/B/loop',
-        );
-
+        $this->link('/tree/A/B', '/tree/A/B/loop');
+        $logger = new CapturingLogger();
         $client = $this->newConnectedClientWithFakeFs();
-        /** @var list<RemoteEntry> $entries */
-        $entries = iterator_to_array(
-            $client->walk('/tree', \IDCT\Networking\Ssh\Directory\SymlinkPolicy::Follow),
-            false,
+        $client->setLogger($logger);
+
+        self::assertSame([
+            '/tree/A/B/leaf.txt' => EntryType::File,
+            '/tree/A/B' => EntryType::Directory,
+            '/tree/A' => EntryType::Directory,
+        ], $this->followed($client, '/tree'));
+        self::assertSame(['/tree/A/B/loop'], $this->remotesLoggedAt($logger, 'debug'));
+        self::assertSame(['SFTP walk skipped symlink cycle'], array_column($logger->at('debug'), 'message'));
+    }
+
+    public function testWalkFollowEntersALinkAboveTheWalkOnce(): void
+    {
+        $this->fixture->writeRemote('/tree/A/in.txt', 'a');
+        $this->fixture->writeRemote('/tree/top.txt', 't');
+        $this->link('/tree', '/tree/A/back');
+
+        // back/A is a real directory the walk is already inside: it is
+        // listed, and only the link in it is left out.
+        self::assertSame([
+            '/tree/A/back/A/in.txt' => EntryType::File,
+            '/tree/A/back/A' => EntryType::Directory,
+            '/tree/A/back/top.txt' => EntryType::File,
+            '/tree/A/back' => EntryType::Directory,
+            '/tree/A/in.txt' => EntryType::File,
+        ], $this->followed($this->newConnectedClientWithFakeFs(), '/tree/A'));
+    }
+
+    public function testWalkFollowEndsAtDirectoriesThatLinkToEachOther(): void
+    {
+        $this->fixture->writeRemote('/tree/a/a.txt', 'a');
+        $this->fixture->writeRemote('/tree/b/b.txt', 'b');
+        $this->link('/tree/b', '/tree/a/tob');
+        $this->link('/tree/a', '/tree/b/toa');
+
+        self::assertSame([
+            '/tree/a/a.txt' => EntryType::File,
+            '/tree/a/tob/b.txt' => EntryType::File,
+            '/tree/a/tob' => EntryType::Directory,
+            '/tree/a' => EntryType::Directory,
+            '/tree/b/b.txt' => EntryType::File,
+            '/tree/b/toa/a.txt' => EntryType::File,
+            '/tree/b/toa' => EntryType::Directory,
+            '/tree/b' => EntryType::Directory,
+        ], $this->followed($this->newConnectedClientWithFakeFs(), '/tree'));
+    }
+
+    public function testWalkFollowEntersEveryLinkToTheSameDirectory(): void
+    {
+        $this->fixture->writeRemote('/shared/x.txt', 'x');
+        mkdir($this->fixture->rootDir . '/tree');
+        $this->link('/shared', '/tree/current');
+        $this->link('/shared', '/tree/previous');
+
+        self::assertSame([
+            '/tree/current/x.txt' => EntryType::File,
+            '/tree/current' => EntryType::Directory,
+            '/tree/previous/x.txt' => EntryType::File,
+            '/tree/previous' => EntryType::Directory,
+        ], $this->followed($this->newConnectedClientWithFakeFs(), '/tree'));
+    }
+
+    public function testWalkFollowResolvesARemoteDirThatIsALinkItself(): void
+    {
+        $this->fixture->writeRemote('/tree/file.txt', 'x');
+        $this->link('/tree', '/tree/self');
+        $this->link('/tree', '/link');
+
+        self::assertSame(
+            ['/link/file.txt' => EntryType::File],
+            $this->followed($this->newConnectedClientWithFakeFs(), '/link'),
+        );
+    }
+
+    public function testWalkFollowEntersADirectoryWhoseNameStartsTheCurrentOne(): void
+    {
+        $this->fixture->writeRemote('/tree/a/x.txt', 'x');
+        mkdir($this->fixture->rootDir . '/tree/ab');
+        $this->link('/tree/a', '/tree/ab/toa');
+
+        self::assertSame([
+            '/tree/a/x.txt' => EntryType::File,
+            '/tree/a' => EntryType::Directory,
+            '/tree/ab/toa/x.txt' => EntryType::File,
+            '/tree/ab/toa' => EntryType::Directory,
+            '/tree/ab' => EntryType::Directory,
+        ], $this->followed($this->newConnectedClientWithFakeFs(), '/tree'));
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function absoluteAndRelativeRemoteDirs(): iterable
+    {
+        yield 'absolute' => ['/tree'];
+        yield 'relative' => ['tree'];
+    }
+
+    /**
+     * Go's pkg/sftp answers REALPATH with the path it was given, made
+     * absolute and cleaned up, links and all.
+     */
+    #[DataProvider('absoluteAndRelativeRemoteDirs')]
+    public function testWalkFollowDoesNotEnterLinksOfAServerThatDoesNotResolveThem(string $remoteDir): void
+    {
+        $this->fixture->writeRemote('/tree/dir/in.txt', 'x');
+        $this->link('/tree/dir', '/tree/ldir');
+        $this->link('/tree', '/tree/self');
+        $logger = new CapturingLogger();
+        $client = $this->newConnectedClientWithFakeFs(
+            sftpRealpath: static fn(mixed $h, string $p): string => $p === '.' ? '/' : '/' . trim($p, '/'),
+        );
+        $client->setLogger($logger);
+
+        self::assertSame([
+            $remoteDir . '/dir/in.txt' => EntryType::File,
+            $remoteDir . '/dir' => EntryType::Directory,
+            $remoteDir . '/ldir' => EntryType::Symlink,
+            $remoteDir . '/self' => EntryType::Symlink,
+        ], $this->followed($client, $remoteDir));
+        self::assertSame(
+            [$remoteDir . '/ldir', $remoteDir . '/self'],
+            $this->remotesLoggedAt($logger, 'notice'),
+        );
+    }
+
+    /**
+     * ext-ssh2 1.4.1 gave '' when the first REALPATH of a session was refused.
+     *
+     * @return iterable<string, array{string|false}>
+     */
+    public static function refusedRealpathAnswers(): iterable
+    {
+        yield 'false' => [false];
+        yield 'an empty string' => [''];
+    }
+
+    #[DataProvider('refusedRealpathAnswers')]
+    public function testWalkFollowKeepsALinkTheServerWillNotResolveAsASymlink(string|false $answer): void
+    {
+        $this->fixture->writeRemote('/tree/dir/in.txt', 'x');
+        $this->link('/tree/dir', '/tree/ldir');
+        $logger = new CapturingLogger();
+        $client = $this->newConnectedClientWithFakeFs(
+            sftpRealpath: fn(mixed $h, string $p): string|false => $p === '/tree/ldir'
+                ? $answer
+                : $this->fixture->sftpRealpath($p),
+        );
+        $client->setLogger($logger);
+
+        self::assertSame([
+            '/tree/dir/in.txt' => EntryType::File,
+            '/tree/dir' => EntryType::Directory,
+            '/tree/ldir' => EntryType::Symlink,
+        ], $this->followed($client, '/tree'));
+        self::assertSame(['/tree/ldir'], $this->remotesLoggedAt($logger, 'notice'));
+    }
+
+    public function testWalkFollowAsksRealpathForTheRemoteDirAndForLinksToDirectoriesOnly(): void
+    {
+        $asked = [];
+        $client = $this->clientRecordingRealpath($asked);
+
+        iterator_to_array($client->walk('/tree', SymlinkPolicy::Follow), false);
+
+        self::assertSame(['/tree', '/tree/ldir'], $asked);
+    }
+
+    public function testWalkSkipAsksNoRealpath(): void
+    {
+        $asked = [];
+        $client = $this->clientRecordingRealpath($asked);
+
+        iterator_to_array($client->walk('/tree'), false);
+
+        self::assertSame([], $asked);
+    }
+
+    public function testWalkFollowKnowsTheServersRootAsADirectoryItIsInside(): void
+    {
+        $this->fixture->writeRemote('/other/leaf.txt', 'x');
+        $this->link('/other', '/other/loop');
+        mkdir($this->fixture->rootDir . '/tree');
+        $this->link('/', '/tree/up');
+
+        self::assertSame([
+            '/tree/up/other/leaf.txt' => EntryType::File,
+            '/tree/up/other' => EntryType::Directory,
+            '/tree/up/tree' => EntryType::Directory,
+            '/tree/up' => EntryType::Directory,
+        ], $this->followed($this->newConnectedClientWithFakeFs(), '/tree'));
+    }
+
+    public function testWalkFollowDropsTheSlashOfARemoteDirTheServerWillNotResolve(): void
+    {
+        $this->fixture->writeRemote('/tree/file.txt', 'x');
+        $this->link('/tree', '/tree/self');
+        $client = $this->newConnectedClientWithFakeFs(
+            sftpRealpath: fn(mixed $h, string $p): string|false => $p === '/tree/'
+                ? false
+                : $this->fixture->sftpRealpath($p),
         );
 
-        $paths = array_map(static fn(RemoteEntry $e): string => $e->path, $entries);
-        // Real leaf reached.
-        self::assertContains('/tree/A/B/leaf.txt', $paths);
-        // No `/loop/loop` chain — we'd see those entries under unbounded
-        // recursion.
-        self::assertEmpty(
-            array_filter($paths, static fn(string $p): bool => str_contains($p, '/loop/loop')),
-        );
+        self::assertSame(['/tree/file.txt' => EntryType::File], $this->followed($client, '/tree/'));
+    }
+
+    public function testWalkFollowThrowsForALinkedDirectoryItCannotList(): void
+    {
+        $this->fixture->writeRemote('/elsewhere/secret.txt', 'x');
+        mkdir($this->fixture->rootDir . '/tree');
+        $this->link('/elsewhere', '/tree/ldir');
+        $client = $this->newConnectedClientWithFakeFs();
+        FakeSftpStreamWrapper::$openFailures['ssh2.sftp://1/tree/ldir'] = true;
+
+        $this->expectException(RemoteFilesystemException::class);
+        $this->expectExceptionMessage('Unable to open remote directory: /tree/ldir');
+        $this->followed($client, '/tree');
     }
 
     public function testWalkFollowPreservesSymlinkWhenTargetUnstatable(): void
@@ -332,54 +525,6 @@ final class DirectoryOperationsTest extends TestCase
         }
         self::assertArrayHasKey('/tree/dangling', $byPath);
         self::assertSame(EntryType::Symlink, $byPath['/tree/dangling']->type);
-    }
-
-    public function testWalkFollowSkipsSymlinkWhenStatLacksDevAndIno(): void
-    {
-        // Some legacy SFTP servers strip dev/ino out of the stat
-        // response. Without those keys the cycle detector can't decide
-        // whether re-entering is safe; the conservative call is to
-        // skip rather than risk unbounded recursion. Simulate that
-        // pathology by returning a stat array WITH a directory mode
-        // but WITHOUT dev/ino keys for the link path.
-        $this->fixture->writeRemote('/tree/payload/inside.txt', 'x');
-        symlink(
-            $this->fixture->rootDir . '/tree/payload',
-            $this->fixture->rootDir . '/tree/sketchy',
-        );
-
-        $client = $this->newConnectedClientWithFakeFs(
-            sftpStat: function (mixed $h, string $p): array|false {
-                $real = $this->fixture->rootDir . '/' . ltrim($p, '/');
-                $st = @stat($real);
-                if ($st === false) {
-                    return false;
-                }
-                // For the suspect link path only, drop dev+ino to
-                // mimic a stat-poor server response.
-                if ($p === '/tree/sketchy') {
-                    unset($st['dev'], $st['ino']);
-                    unset($st[0], $st[1]);
-                }
-
-                return $st;
-            },
-        );
-
-        /** @var list<RemoteEntry> $entries */
-        $entries = iterator_to_array(
-            $client->walk('/tree', \IDCT\Networking\Ssh\Directory\SymlinkPolicy::Follow),
-            false,
-        );
-
-        $paths = array_map(static fn(RemoteEntry $e): string => $e->path, $entries);
-        // The suspect link itself isn't recursed (no Directory entry
-        // for it) and isn't yielded as Other / File either — the
-        // skip-on-unreadable-inode branch fires.
-        self::assertNotContains('/tree/sketchy', $paths);
-        self::assertNotContains('/tree/sketchy/inside.txt', $paths);
-        // The canonical path is still walked normally.
-        self::assertContains('/tree/payload/inside.txt', $paths);
     }
 
     public function testWalkFollowYieldsSymlinkForUnusualTargetTypes(): void
@@ -846,6 +991,58 @@ final class DirectoryOperationsTest extends TestCase
 
     // ─── helpers ───────────────────────────────────────────────────────
 
+    /** Links `$link` to `$target`, both paths on the fake server. */
+    private function link(string $target, string $link): void
+    {
+        symlink($this->fixture->rootDir . $target, $this->fixture->rootDir . $link);
+    }
+
+    /**
+     * walk() under Follow as path => type, in its order. A walk that does
+     * not end fails here instead of running on.
+     *
+     * @return array<string, EntryType>
+     */
+    private function followed(SftpClient $client, string $remoteDir): array
+    {
+        $entries = [];
+        foreach ($client->walk($remoteDir, SymlinkPolicy::Follow) as $entry) {
+            self::assertArrayNotHasKey($entry->path, $entries);
+            $entries[$entry->path] = $entry->type;
+            self::assertLessThan(200, \count($entries), 'the walk does not end');
+        }
+
+        return $entries;
+    }
+
+    /**
+     * @return list<string> the `remote` of each record at `$level`
+     */
+    private function remotesLoggedAt(CapturingLogger $logger, string $level): array
+    {
+        return array_column(array_column($logger->at($level), 'context'), 'remote');
+    }
+
+    /**
+     * A client on /tree, which holds a directory, a link to it and a link to a file.
+     *
+     * @param list<string> $asked receives the path of every REALPATH request
+     */
+    private function clientRecordingRealpath(array &$asked): SftpClient
+    {
+        $this->fixture->writeRemote('/tree/dir/in.txt', 'x');
+        $this->link('/tree/dir', '/tree/ldir');
+        $this->link('/tree/dir/in.txt', '/tree/lfile');
+
+        return $this->newConnectedClientWithFakeFs(
+            sftpRealpath: function (mixed $h, string $p) use (&$asked): string|false {
+                $asked[] = $p;
+
+                return $this->fixture->sftpRealpath($p);
+            },
+        );
+    }
+
     /**
      * Wires the Ssh2FunctionsInterface mock so sftp* primitives operate on
      * the SftpFixture tmpdir. Optional callables override individual methods
@@ -856,6 +1053,7 @@ final class DirectoryOperationsTest extends TestCase
      * @param (callable(mixed, string): bool)|null $sftpUnlink
      * @param (callable(mixed, string): array<int|string, int>|false)|null $sftpStat
      * @param (callable(mixed, string): void)|null $onMkdir spy hook
+     * @param (callable(mixed, string): (string|false))|null $sftpRealpath
      */
     private function newConnectedClientWithFakeFs(
         bool $atomic = false,
@@ -864,13 +1062,16 @@ final class DirectoryOperationsTest extends TestCase
         ?callable $sftpUnlink = null,
         ?callable $sftpStat = null,
         ?callable $onMkdir = null,
+        ?callable $sftpRealpath = null,
     ): SftpClient {
         $client = new SftpClient(false, $this->ssh2, new NoRetryPolicy(), $atomic);
         $client->setCredentials(Credentials::withPassword('alice', 'secret'));
         $this->ssh2->method('connect')->willReturn($this->session);
         $this->ssh2->method('authPassword')->willReturn(true);
         $this->ssh2->method('sftp')->willReturn($this->sftpHandle);
-        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
+        $this->ssh2->method('sftpRealpath')->willReturnCallback(
+            $sftpRealpath ?? fn(mixed $h, string $p): string|false => $this->fixture->sftpRealpath($p),
+        );
         $this->ssh2->method('sftpStreamUri')->willReturnCallback(
             static fn(object $h, string $p): string => 'ssh2.sftp://1/' . ltrim($p, '/'),
         );
@@ -893,17 +1094,7 @@ final class DirectoryOperationsTest extends TestCase
             $sftpUnlink ?? static fn(mixed $h, string $p): bool => @unlink($abs($p)),
         );
         $this->ssh2->method('sftpStat')->willReturnCallback(
-            $sftpStat ?? static function (mixed $h, string $p) use ($abs): array|false {
-                $real = $abs($p);
-                if (! file_exists($real)) {
-                    return false;
-                }
-                $stat = stat($real);
-
-                // Normalise to the ssh2_sftp_stat shape — keyed array with
-                // the numeric + named entries. PHP's stat() already returns both.
-                return $stat === false ? false : $stat;
-            },
+            $sftpStat ?? fn(mixed $h, string $p): array|false => $this->fixture->sftpStat($p),
         );
 
         $client->connect('example.com');

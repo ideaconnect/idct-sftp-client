@@ -82,6 +82,9 @@ final class SftpContext implements Context
     /** @var list<RemoteEntry>|null */
     private ?array $lastWalk = null;
 
+    /** The directory the last walk-step walked. */
+    private string $lastWalkRoot = '';
+
     /** Set by the capturing-logger step; consumed by record-context assertions. */
     private ?CapturingLogger $capturingLogger = null;
 
@@ -1362,6 +1365,52 @@ final class SftpContext implements Context
             $entries[] = $entry;
         }
         $this->lastWalk = $entries;
+        $this->lastWalkRoot = $remoteDir;
+    }
+
+    /**
+     * The client cannot make a link, so this step opens a session of its own.
+     */
+    #[Given('/^the remote directory "([^"]+)" has a symlink "([^"]+)" pointing to "([^"]+)"$/')]
+    public function theRemoteDirectoryHasASymlink(string $dir, string $name, string $target): void
+    {
+        $session = ssh2_connect($this->host, $this->port);
+        Assert::assertNotFalse($session, 'could not connect');
+        Assert::assertTrue(ssh2_auth_password($session, $this->user, $this->pass), 'could not log in');
+        $sftp = ssh2_sftp($session);
+        Assert::assertNotFalse($sftp, 'could not start the SFTP subsystem');
+        Assert::assertTrue(
+            ssh2_sftp_symlink($sftp, $target, $dir . '/' . $name),
+            "could not link {$dir}/{$name} to {$target}",
+        );
+        ssh2_disconnect($session);
+    }
+
+    #[When('/^I walk "([^"]+)" following symlinks$/')]
+    public function iWalkFollowingSymlinks(string $remoteDir): void
+    {
+        $entries = [];
+        foreach ($this->requireClient()->walk($remoteDir, SymlinkPolicy::Follow) as $entry) {
+            $entries[] = $entry;
+            // A walk that does not end fails here instead of running on.
+            Assert::assertLessThan(100, \count($entries), 'the walk does not end');
+        }
+        $this->lastWalk = $entries;
+        $this->lastWalkRoot = $remoteDir;
+    }
+
+    #[Then('/^the walk contains exactly: (.+)$/')]
+    public function walkContainsExactly(string $expected): void
+    {
+        Assert::assertNotNull($this->lastWalk, 'no walk step ran before this assertion');
+        $found = array_map(
+            fn(RemoteEntry $e): string => substr($e->path, \strlen($this->lastWalkRoot) + 1),
+            $this->lastWalk,
+        );
+        sort($found);
+        $paths = explode(', ', $expected);
+        sort($paths);
+        Assert::assertSame($paths, $found);
     }
 
     #[Then('/^the walk yielded (\d+) entries$/')]
