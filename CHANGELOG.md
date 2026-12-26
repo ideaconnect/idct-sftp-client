@@ -489,6 +489,11 @@
   with the lowercase hex SHA-1 fingerprint, as `README.md` and
   `SECURITY.md` already said, and the step already checked for such a
   line; both now say `sha1-fpr` (#51).
+* The docblocks of `DownloadResult::$skipped` and `RemoteEntry::$path`
+  promised absolute remote paths. The paths are built on the
+  `$remoteDir` given to `downloadDirectory()` or `walk()`, so a
+  relative one gives relative paths, and the docblocks now say so
+  (#74).
 
 ## 1.0.2 — 2026-10-23
 
