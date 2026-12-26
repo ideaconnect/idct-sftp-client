@@ -2312,6 +2312,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     public function removeDirectoryTree(string $remoteDir): self
     {
         PathValidator::validateRemotePath($remoteDir);
+        // `/` becomes an empty path here, and getFileList() refuses that on
+        // purpose: the server's root is never removed.
         $remoteDir = rtrim($remoteDir, '/');
         $sftp = $this->requireSftp();
 
@@ -2356,7 +2358,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $current = $inside === [] ? '' : $inside[\count($inside) - 1];
         $remoteDir = rtrim($remoteDir, '/');
 
-        foreach ($this->retryRead('walk', fn(): array => $this->getFileList($remoteDir)) as $name) {
+        foreach ($this->retryRead('walk', fn(): array => $this->getFileList($remoteDir === '' ? '/' : $remoteDir)) as $name) {
             $path = $remoteDir . '/' . $name;
             $type = $this->retryRead('walk', fn(): EntryType => $this->entryType($path));
 
@@ -2492,7 +2494,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         array &$skipped,
         array &$failures,
     ): void {
-        $names = $this->retryRead('downloadDirectory', fn(): array => $this->getFileList($remoteDir));
+        $names = $this->retryRead('downloadDirectory', fn(): array => $this->getFileList($remoteDir === '' ? '/' : $remoteDir));
         foreach ($names as $name) {
             $remotePath = $remoteDir . '/' . $name;
             // $localPath is handed to download() as is (it applies the
