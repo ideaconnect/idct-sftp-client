@@ -860,7 +860,7 @@ composer qa                   # cs check + phpstan + phpunit
 composer cs-fix               # apply CS fixes
 composer stan                 # phpstan level max
 composer test                 # phpunit (100% line coverage gate)
-composer infection            # mutation testing (gates at 85 MSI / 85 covered MSI)
+composer infection            # mutation testing (gates in infection.json5)
 tests/functional/bin/up       # start dockerised SFTP fixtures (atmoz + openssh + S3Mock + toxiproxy)
 composer behat                # run Behat against the fixture
 SFTP_PORT=2223 composer behat # run the same suite against OpenSSH 9.x

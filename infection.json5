@@ -21,11 +21,11 @@
     // that dominate every PHP project and that no amount of test
     // tightening can kill without resorting to brittle assertions
     // (exact exception phrasings, exact log records, etc.). After
-    // those filters the baseline sits at ~92% MSI / ~93% Covered
-    // MSI; gates at 90/91 leave working room for ordinary suite
+    // those filters the baseline sits at ~96% MSI / ~96% Covered
+    // MSI; gates at 93/94 leave working room for ordinary suite
     // fluctuation while still catching genuine regressions.
-    "minMsi": 90,
-    "minCoveredMsi": 91,
+    "minMsi": 93,
+    "minCoveredMsi": 94,
     "mutators": {
         // `@default` keeps the standard mutator set (without this, listing
         // ONLY the global-ignore filter below disables all mutators —

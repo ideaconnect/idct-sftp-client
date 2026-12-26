@@ -485,6 +485,14 @@
   already empty in 2.7.0, the lowest release `composer.json` allows, so
   no rule is lost (#60).
 
+* The mutation job tries every mutant again. `phpunit.xml.dist` asked
+  for path coverage in every coverage run, which slowed the suite about
+  25 times, and Infection skips a mutant whose covering tests took 30
+  seconds or more in its initial run: 102 to 646 of about 1800,
+  depending on the runner. Path coverage is now asked for with
+  `--path-coverage`, as CI's unit legs do. The gates in
+  `infection.json5` go from 90 / 91 to 93 / 94 (#75).
+
 ### Documentation
 
 * `CONTRIBUTING.md`'s changelog rule names a heading for each kind of
