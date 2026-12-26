@@ -11,7 +11,8 @@ namespace IDCT\Networking\Ssh\Directory;
 final readonly class RemoteEntry
 {
     /**
-     * @param string $path Absolute remote path of the entry.
+     * @param string $path Remote path of the entry, built on `walk()`'s `$remoteDir` as
+     *        given: a relative `$remoteDir` gives relative paths.
      * @param EntryType $type Regular file, directory, symlink, or "other" (devices/FIFOs).
      * @param int<0, max>|null $size Bytes for regular files; null for everything else.
      */
