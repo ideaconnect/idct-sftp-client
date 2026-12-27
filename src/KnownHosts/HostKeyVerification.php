@@ -12,10 +12,12 @@ namespace IDCT\Networking\Ssh\KnownHosts;
  * appended via TOFU (so the caller can pick an `info`-vs-`debug`
  * log level for the two cases).
  *
- * Failure cases (unreadable fingerprint, mismatch, unknown-host
- * under Reject policy) are signalled by a thrown
- * {@see \IDCT\Networking\Ssh\Exception\ConnectionException}, not by
- * this value — there is no "rejected" instance.
+ * Failure cases are signalled by a thrown exception, not by this value —
+ * there is no "rejected" instance: a mismatch and an unknown host under
+ * Reject policy by
+ * {@see \IDCT\Networking\Ssh\Exception\HostKeyVerificationException}, an
+ * unreadable fingerprint by its parent
+ * {@see \IDCT\Networking\Ssh\Exception\ConnectionException}.
  */
 final readonly class HostKeyVerification
 {

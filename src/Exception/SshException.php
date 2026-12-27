@@ -16,8 +16,9 @@ namespace IDCT\Networking\Ssh\Exception;
  *     }
  *
  * Concrete subclasses (AuthenticationException, ConfigurationException,
- * ConnectionException, RemoteFilesystemException, TransferException,
- * InvalidPathException) let callers narrow when they need to react
- * differently to different failure modes.
+ * ConnectionException, HostKeyVerificationException,
+ * RemoteFilesystemException, TransferException, InvalidPathException) let
+ * callers narrow when they need to react differently to different failure
+ * modes.
  */
 abstract class SshException extends \RuntimeException {}

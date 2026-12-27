@@ -7,6 +7,7 @@ namespace IDCT\Networking\Ssh\Retry;
 use IDCT\Networking\Ssh\Exception\AuthenticationException;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
+use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\Exception\InvalidPathException;
 use IDCT\Networking\Ssh\Exception\SshException;
 use IDCT\Networking\Ssh\Exception\TransferException;
@@ -26,10 +27,14 @@ use IDCT\Networking\Ssh\Exception\TransferException;
  *   caller bug. Retrying executes the same wrong call again.
  * - {@see AuthenticationException}: retrying password-rejected attempts
  *   is how IP bans get earned.
+ * - {@see HostKeyVerificationException}: the server showed a host key the
+ *   caller does not trust. Every retry would be one more session with
+ *   that server, and a key that passes on a later one passes by luck.
  *
  * ## Retryable
  *
- * - Any {@see ConnectionException}: transport-level, generally transient.
+ * - Any other {@see ConnectionException}: transport-level, generally
+ *   transient.
  * - {@see TransferException} whose message contains a known transient
  *   fragment (see {@see self::RETRYABLE_TRANSFER_MESSAGE_FRAGMENTS}).
  *
@@ -40,7 +45,7 @@ final class RetryClassifier
 {
     /**
      * Transient-failure substrings inside `TransferException::getMessage()`
-     * that the client treats as retryable in addition to all
+     * that the client treats as retryable in addition to
      * `ConnectionException` failures.
      *
      * Message-matching is the pragmatic compromise: we can't introduce a
@@ -72,6 +77,10 @@ final class RetryClassifier
             return false;
         }
         if ($e instanceof AuthenticationException) {
+            return false;
+        }
+        // Before its parent ConnectionException, which is retryable.
+        if ($e instanceof HostKeyVerificationException) {
             return false;
         }
         if ($e instanceof ConnectionException) {

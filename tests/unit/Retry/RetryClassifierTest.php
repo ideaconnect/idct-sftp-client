@@ -7,6 +7,7 @@ namespace IDCT\Networking\Ssh\Tests\Retry;
 use IDCT\Networking\Ssh\Exception\AuthenticationException;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
+use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\Exception\InvalidPathException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\SshException;
@@ -44,7 +45,11 @@ final class RetryClassifierTest extends TestCase
             new AuthenticationException('rejected'),
             false,
         ];
-        yield 'ConnectionException is always retryable (transport)' => [
+        yield 'HostKeyVerificationException is never retryable (refused host key)' => [
+            new HostKeyVerificationException('mismatch'),
+            false,
+        ];
+        yield 'any other ConnectionException is retryable (transport)' => [
             new ConnectionException('peer reset'),
             true,
         ];

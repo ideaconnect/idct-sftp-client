@@ -20,9 +20,11 @@ use IDCT\Networking\Ssh\Exception\SshException;
  * - MUST be idempotent and stateless across calls. The client passes the
  *   current attempt number; do not track it internally.
  * - MUST NEVER retry exceptions of type
- *   {@see \IDCT\Networking\Ssh\Exception\AuthenticationException} or
- *   {@see \IDCT\Networking\Ssh\Exception\ConfigurationException} (would
- *   cause IP bans / waste of effort). The default implementation shipped
+ *   {@see \IDCT\Networking\Ssh\Exception\AuthenticationException},
+ *   {@see \IDCT\Networking\Ssh\Exception\ConfigurationException} or
+ *   {@see \IDCT\Networking\Ssh\Exception\HostKeyVerificationException}
+ *   (would cause IP bans / waste of effort / more sessions with a server
+ *   whose host key was refused). The default implementation shipped
  *   with `idct/sftp-client` enforces this; custom implementations should
  *   too.
  * - SHOULD add jitter to avoid thundering-herd reconnects.

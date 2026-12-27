@@ -7,6 +7,7 @@ namespace IDCT\Networking\Ssh\Tests\KnownHosts;
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
+use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
 use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
 use IDCT\Networking\Ssh\KnownHosts\HostKeyDecision;
@@ -14,9 +15,11 @@ use IDCT\Networking\Ssh\KnownHosts\HostKeyVerifier;
 use IDCT\Networking\Ssh\KnownHosts\KnownHostsFile;
 use IDCT\Networking\Ssh\KnownHosts\UnknownHostPolicy;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
+use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -44,6 +47,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(\IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Exception\SshException::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Exception\ConnectionException::class)]
+#[UsesClass(HostKeyVerificationException::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Exception\ConfigurationException::class)]
 final class ConnectKnownHostsTest extends TestCase
 {
@@ -182,6 +186,75 @@ final class ConnectKnownHostsTest extends TestCase
         $client->connect('example.com', 22, knownHostsFile: $path);
     }
 
+    /**
+     * @return iterable<string, array{string|null, string|null, string}>
+     */
+    public static function refusedHostKeys(): iterable
+    {
+        yield 'a wrong pin' => [
+            str_repeat('f', 40),
+            null,
+            'Host key fingerprint mismatch for example.com:22',
+        ];
+        yield 'a wrong known_hosts entry' => [
+            null,
+            'example.com sha1-fpr ' . str_repeat('f', 40) . "\n",
+            'Known-hosts mismatch for example.com:22',
+        ];
+        yield 'an unknown host under Reject' => [
+            null,
+            'other.example.com sha1-fpr ' . self::SERVER_FP . "\n",
+            'Unknown host example.com:22',
+        ];
+    }
+
+    /**
+     * The policy must not even be asked: a caller's own policy may retry
+     * whatever it is asked about.
+     */
+    #[DataProvider('refusedHostKeys')]
+    public function testARefusedHostKeyEndsConnectAtTheFirstHandshake(
+        ?string $pin,
+        ?string $knownHosts,
+        string $message,
+    ): void {
+        $this->ssh2->expects(self::once())->method('connect');
+        $this->ssh2->method('fingerprintFlags')->willReturn(1);
+        $policy = $this->createMock(RetryPolicyInterface::class);
+        $policy->expects(self::never())->method('nextDelayMs');
+
+        $this->expectException(HostKeyVerificationException::class);
+        $this->expectExceptionMessage($message);
+        $this->connectChecking($this->ssh2, $policy, $pin, $knownHosts);
+    }
+
+    /**
+     * @return iterable<string, array{string|null, string|null}>
+     */
+    public static function acceptedHostKeys(): iterable
+    {
+        yield 'the pin' => [self::SERVER_FP, null];
+        yield 'the known_hosts entry' => [null, 'example.com sha1-fpr ' . self::SERVER_FP . "\n"];
+    }
+
+    /** A key nobody could read was not refused: the next handshake may show it. */
+    #[DataProvider('acceptedHostKeys')]
+    public function testAHostKeyThatCannotBeReadIsReadAgainOnANewSession(?string $pin, ?string $knownHosts): void
+    {
+        $ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
+        $ssh2->expects(self::exactly(2))->method('connect')->willReturn($this->session);
+        $ssh2->method('fingerprintFlags')->willReturn(1);
+        $ssh2->expects(self::exactly(2))->method('fingerprint')
+            ->with($this->session, 1)
+            ->willReturnOnConsecutiveCalls(false, self::SERVER_FP);
+        $ssh2->method('authPassword')->willReturn(true);
+        $ssh2->expects(self::once())->method('sftp')->willReturn($this->sftpHandle);
+        $policy = $this->createMock(RetryPolicyInterface::class);
+        $policy->expects(self::once())->method('nextDelayMs')->with(1)->willReturn(1);
+
+        $this->connectChecking($ssh2, $policy, $pin, $knownHosts);
+    }
+
     public function testKnownHostsAndExpectedFingerprintBothRunSuccessPath(): void
     {
         // Both checks must pass when both are configured. SERVER_FP is a
@@ -239,6 +312,29 @@ final class ConnectKnownHostsTest extends TestCase
         );
         self::assertFalse($second->tofuAppended);
         self::assertSame(self::SERVER_FP, $second->fingerprint);
+    }
+
+    /** connect() to example.com:22 with a SHA-1 pin, a known_hosts file of that content, or both. */
+    private function connectChecking(
+        Ssh2FunctionsInterface $ssh2,
+        RetryPolicyInterface $policy,
+        ?string $pin,
+        ?string $knownHosts,
+    ): void {
+        $path = null;
+        if ($knownHosts !== null) {
+            $path = $this->tmpDir . '/known';
+            file_put_contents($path, $knownHosts);
+        }
+        $client = new SftpClient(false, $ssh2, $policy);
+        $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+        $client->connect(
+            'example.com',
+            22,
+            expectedFingerprint: $pin,
+            fingerprintAlgorithm: FingerprintAlgorithm::Sha1,
+            knownHostsFile: $path,
+        );
     }
 
     private function newClient(): SftpClient

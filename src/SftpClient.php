@@ -19,6 +19,7 @@ use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\AuthenticationException;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
+use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\SshException;
 use IDCT\Networking\Ssh\Exception\TransferException;
@@ -573,7 +574,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     'actual' => $actualHex,
                 ]);
 
-                throw new ConnectionException(\sprintf(
+                throw new HostKeyVerificationException(\sprintf(
                     'Host key fingerprint mismatch for %s:%d (expected %s, got %s).',
                     $host,
                     $port,
@@ -2792,7 +2793,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      *
      * Decision flow:
      * - If $operation throws an exception classified as never-retry
-     *   (auth, config, path validation), propagate immediately.
+     *   (auth, config, path validation, refused host key), propagate
+     *   immediately.
      * - Otherwise ask the policy for the next delay. 0 means "give up";
      *   propagate the most recent exception.
      * - Then ask $mayRetry, when given. false means the operation cannot

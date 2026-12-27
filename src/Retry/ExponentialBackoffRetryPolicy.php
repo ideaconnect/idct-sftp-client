@@ -61,7 +61,8 @@ final class ExponentialBackoffRetryPolicy implements RetryPolicyInterface
      * `$lastError` is accepted for interface conformance — this policy
      * doesn't differentiate by exception type because `SftpClient`'s
      * `isRetryable()` already filters out never-retry classes
-     * (auth, configuration, path validation) before calling here.
+     * (auth, configuration, path validation, refused host key) before
+     * calling here.
      */
     public function nextDelayMs(int $attempt, SshException $lastError): int
     {
