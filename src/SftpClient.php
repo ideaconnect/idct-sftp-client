@@ -920,19 +920,18 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
             }
 
+            // Compared before the rename: a file that fails is never moved
+            // onto the destination. With atomic uploads off, $writePath is
+            // the destination.
+            $this->verifyRemoteHash($localFilePath, $finalPath, $writePath);
+
             if ($useAtomic) {
-                $placed = $this->renameIntoPlace($sftp, $writePath, $finalPath, $mayReplace);
-            }
-            // Checksum the file at its FINAL path — atomic rename means
-            // the partial path is gone by the time we get here. An upload
-            // that was not moved there has no file of its own to check.
-            if ($placed) {
-                $this->verifyRemoteHash($localFilePath, $finalPath);
+                $placed = $this->renameIntoPlace($writePath, $finalPath, $mayReplace);
             }
         } catch (\Throwable $e) {
             $progress?->failed($e);
             if ($useAtomic) {
-                $this->cleanupPartial($sftp, $writePath);
+                $this->cleanupPartial($writePath);
             }
 
             throw $e;
@@ -940,7 +939,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         // Outside the try: a listener that throws here must not be told twice.
         if (! $placed) {
-            $this->cleanupPartial($sftp, $writePath);
+            $this->cleanupPartial($writePath);
             $progress?->failed(new RemoteFilesystemException(
                 'Did not move the upload into place at ' . $finalPath . ': the destination exists',
             ));
@@ -1052,12 +1051,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
 
             if ($useAtomic) {
-                $this->renameIntoPlace($sftp, $writePath, $finalPath);
+                $this->renameIntoPlace($writePath, $finalPath);
             }
         } catch (\Throwable $e) {
             $progress?->failed($e);
             if ($useAtomic) {
-                $this->cleanupPartial($sftp, $writePath);
+                $this->cleanupPartial($writePath);
             }
 
             throw $e;
@@ -1227,7 +1226,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * the open partial must reach it and be no longer than the local
      * file; a server that answers no stat of the open file is not
      * checked. Failures leave the partial in place so the next attempt
-     * can resume.
+     * can resume, except a checksum mismatch, which deletes it.
      */
     private function doResumeUpload(
         string $localFilePath,
@@ -1285,7 +1284,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         // NOTE: deliberately no partial-unlink in this catch arm. Resume
         // failures must preserve the partial so the next resumeUpload()
-        // call can pick up where this attempt left off.
+        // call can pick up where this attempt left off. A checksum
+        // mismatch deletes it before it gets here.
         try {
             $localStream = @fopen($localFilePath, 'rb');
             if ($localStream === false) {
@@ -1368,10 +1368,20 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
             }
 
+            // Compared before the rename, with atomic uploads off too: the
+            // bytes are in the partial either way. More appending cannot
+            // repair a partial that differs, so the next call starts over.
+            // A hasher that fails says nothing about it, and it is kept.
+            $mismatch = $this->checksumMismatch($localFilePath, $finalPath, $partialPath);
+            if ($mismatch !== null) {
+                $this->cleanupPartial($partialPath);
+
+                throw $mismatch;
+            }
+
             // A refused rename keeps the partial: the next resumeUpload()
             // call finds it complete and only repeats the rename.
-            $this->renameIntoPlace($sftp, $partialPath, $finalPath);
-            $this->verifyRemoteHash($localFilePath, $finalPath);
+            $this->renameIntoPlace($partialPath, $finalPath);
         } catch (\Throwable $e) {
             $progress?->failed($e);
 
@@ -1569,13 +1579,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * Errors are swallowed (logged at warning) — the partial may already have
      * been unlinked, the peer may be gone, or the server may forbid unlink;
      * propagating would mask the original upload failure that triggered this.
-     *
-     * @param resource $sftp
+     * The handle is asked for here: a remote hasher may have reconnected
+     * since the upload began.
      */
-    private function cleanupPartial(mixed $sftp, string $partialPath): void
+    private function cleanupPartial(string $partialPath): void
     {
         try {
-            $this->ssh2->sftpUnlink($sftp, $partialPath);
+            $this->ssh2->sftpUnlink($this->requireSftp(), $partialPath);
         } catch (\Throwable $e) {
             $this->log('warning', 'SFTP partial cleanup failed', [
                 'partial' => $partialPath,
@@ -1605,7 +1615,6 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * does not change it. The exception to that: a session that dropped at
      * the first rename is a {@see ConnectionException}, which is retried.
      *
-     * @param resource $sftp
      * @param bool $mayReplace whether an entry at the destination may be replaced
      * @return bool true when the partial is at `$finalPath`; false when the
      *        first rename was refused, something is at the destination and
@@ -1613,8 +1622,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * @throws TransferException
      * @throws ConnectionException
      */
-    private function renameIntoPlace(mixed $sftp, string $partialPath, string $finalPath, bool $mayReplace = true): bool
+    private function renameIntoPlace(string $partialPath, string $finalPath, bool $mayReplace = true): bool
     {
+        // Not the caller's handle: a remote hasher may have reconnected.
+        $sftp = $this->requireSftp();
+
         // Kept in a variable: the same call is made again below, and PHPStan
         // would otherwise carry this result over to it.
         $renamed = $this->ssh2->sftpRename($sftp, $partialPath, $finalPath);
@@ -1672,20 +1684,40 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     }
 
     /**
-     * If a {@see RemoteHasherInterface} is installed, hash both sides
-     * and throw a {@see TransferException} on mismatch. No-op when no
-     * hasher is configured.
-     *
-     * Called at the end of upload / resumeUpload / download /
-     * resumeDownload — after size verification but before progress
-     * `completed()`. `resumeDownload()` also calls it for a file that is
-     * already complete, where nothing was copied.
+     * {@see checksumMismatch()}, throwing the mismatch.
      */
-    private function verifyRemoteHash(string $localPath, string $remotePath): void
+    private function verifyRemoteHash(string $localPath, string $remotePath, ?string $hashedPath = null): void
     {
+        $mismatch = $this->checksumMismatch($localPath, $remotePath, $hashedPath);
+        if ($mismatch !== null) {
+            throw $mismatch;
+        }
+    }
+
+    /**
+     * If a {@see RemoteHasherInterface} is installed, hash both sides
+     * and return a {@see TransferException} when they differ. null when
+     * they match or no hasher is configured. A digest that cannot be
+     * computed is thrown, not returned.
+     *
+     * Called by upload / resumeUpload before the file is moved onto
+     * `$remotePath`, and by download / resumeDownload once it is local:
+     * after size verification and before progress `completed()`.
+     * `resumeDownload()` also calls it for a file that is already
+     * complete, where nothing was copied.
+     *
+     * @param string $remotePath the file the mismatch message names
+     * @param ?string $hashedPath where its bytes are on the server, when
+     *        that is not `$remotePath` yet
+     */
+    private function checksumMismatch(
+        string $localPath,
+        string $remotePath,
+        ?string $hashedPath = null,
+    ): ?TransferException {
         $hasher = $this->remoteHasher;
         if ($hasher === null) {
-            return;
+            return null;
         }
         $algo = $hasher->algorithm();
 
@@ -1708,9 +1740,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 $algo,
             ));
         }
-        $remoteHex = $hasher->hash($this, $remotePath);
+        $remoteHex = $hasher->hash($this, $hashedPath ?? $remotePath);
         if (! hash_equals(strtolower($localHex), strtolower($remoteHex))) {
-            throw new TransferException(\sprintf(
+            return new TransferException(\sprintf(
                 'Checksum mismatch (%s) for %s: local=%s remote=%s',
                 $algo,
                 $remotePath,
@@ -1722,6 +1754,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             'remote' => $remotePath,
             'algorithm' => $algo,
         ]);
+
+        return null;
     }
 
     /** {@inheritDoc} */

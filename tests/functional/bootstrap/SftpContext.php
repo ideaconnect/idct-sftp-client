@@ -15,6 +15,7 @@ use Behat\Step\When;
 use IDCT\Networking\Ssh\Auth\Credentials;
 use IDCT\Networking\Ssh\Auth\StaticCredentialsLoader;
 use IDCT\Networking\Ssh\Checksum\RedownloadRemoteHasher;
+use IDCT\Networking\Ssh\Checksum\RemoteHasherInterface;
 use IDCT\Networking\Ssh\Directory\ConflictPolicy;
 use IDCT\Networking\Ssh\Directory\DownloadResult;
 use IDCT\Networking\Ssh\Directory\EntryType;
@@ -1478,6 +1479,35 @@ final class SftpContext implements Context
     public function clientUsesRedownloadHasher(string $algorithm): void
     {
         $this->requireClient()->setRemoteHasher(new RedownloadRemoteHasher($algorithm));
+    }
+
+    /**
+     * Stands for a file damaged on its way. Only the first answer is wrong:
+     * the "contains" step downloads through the same client, which compares
+     * that file too.
+     */
+    #[Given('/^the client uses a remote hasher whose first digest is wrong$/')]
+    public function clientUsesHasherWrongOnce(): void
+    {
+        $this->requireClient()->setRemoteHasher(new class implements RemoteHasherInterface {
+            private bool $wrong = true;
+
+            public function algorithm(): string
+            {
+                return 'sha256';
+            }
+
+            public function hash(SftpClient $client, string $remotePath): string
+            {
+                if ($this->wrong) {
+                    $this->wrong = false;
+
+                    return str_repeat('0', 64);
+                }
+
+                return (new RedownloadRemoteHasher())->hash($client, $remotePath);
+            }
+        });
     }
 
     #[Given('/^the client has remote prefix "([^"]+)"$/')]

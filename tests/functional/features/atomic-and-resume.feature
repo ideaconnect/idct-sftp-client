@@ -63,6 +63,32 @@ Feature: Atomic uploads and resume semantics
     Then the remote file "/data/long.bin" contains "AAAABBBBCCCCDDDD"
     And no remote partial file is left behind in "/data"
 
+  # With a remote hasher the partial is compared before it is moved onto
+  # the destination (#83). "GOOD-OLD" must survive a mismatch, and the
+  # .resume partial must go, so that the next call starts over.
+  Scenario: A resumed upload that fails its checksum leaves the destination as it was
+    Given the remote file "/data/doc.txt" already contains "GOOD-OLD"
+    And a remote partial "/data/.doc.txt.resume" exists with contents "QQQQ"
+    And I have a local file "new.txt" containing "NEW content"
+    And the client uses a RedownloadRemoteHasher with algorithm "sha256"
+    When I resume upload of "new.txt" to "/data/doc.txt"
+    Then a transfer error is reported
+    And the remote file "/data/doc.txt" contains "GOOD-OLD"
+    When I resume upload of "new.txt" to "/data/doc.txt"
+    Then the remote file "/data/doc.txt" contains "NEW content"
+    When I getFileList "/data" with dot entries
+    Then the file list contains exactly: ., .., doc.txt
+
+  Scenario: An upload that fails its checksum leaves the existing file in place
+    Given the remote file "/data/doc.txt" already contains "first version"
+    And I have a local file "second.txt" containing "second version"
+    And the client uses a remote hasher whose first digest is wrong
+    When I upload "second.txt" to "/data/doc.txt"
+    Then a transfer error is reported
+    And the remote file "/data/doc.txt" contains "first version"
+    When I getFileList "/data" with dot entries
+    Then the file list contains exactly: ., .., doc.txt
+
   Scenario: Resume a download from a server-side source into a partial local file
     Given I have a local file "partial-dl.bin" containing "AAAA"
     And the remote file "/data/source.bin" already contains "AAAABBBBCCCC"

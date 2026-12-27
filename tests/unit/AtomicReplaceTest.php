@@ -6,6 +6,7 @@ namespace IDCT\Networking\Ssh\Tests;
 
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Checksum\RedownloadRemoteHasher;
 use IDCT\Networking\Ssh\Checksum\RemoteHasherInterface;
 use IDCT\Networking\Ssh\Directory\ConflictPolicy;
 use IDCT\Networking\Ssh\Directory\DirectoryFailure;
@@ -43,6 +44,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(\IDCT\Networking\Ssh\Transfer\StreamCopier::class)]
 #[UsesClass(AuthMode::class)]
 #[UsesClass(Credentials::class)]
+#[UsesClass(RedownloadRemoteHasher::class)]
 #[UsesClass(ExponentialBackoffRetryPolicy::class)]
 #[UsesClass(ConflictPolicy::class)]
 #[UsesClass(DirectoryFailure::class)]
@@ -84,6 +86,9 @@ final class AtomicReplaceTest extends TestCase
     /** @var list<string> every path the client stat()ed */
     private array $stats = [];
 
+    /** bytes the double adds to every size it reports */
+    private int $sizeError = 0;
+
     protected function setUp(): void
     {
         $this->fixture = new SftpFixture();
@@ -101,7 +106,7 @@ final class AtomicReplaceTest extends TestCase
             clearstatcache(true, $abs);
             $st = @stat($abs);
 
-            return $st === false ? false : ['size' => $st['size'], 'mode' => $st['mode']];
+            return $st === false ? false : ['size' => $st['size'] + $this->sizeError, 'mode' => $st['mode']];
         });
         $this->ssh2->method('sftpRename')->willReturnCallback(function (mixed $h, string $from, string $to): bool {
             $this->renames[] = [$from, $to];
@@ -584,17 +589,295 @@ final class AtomicReplaceTest extends TestCase
     {
         $local = $this->localTree('dest.bin');
         $this->atFirstRename = $this->otherClientWrites(...);
-        $asked = 0;
-        $client = $this->client()->setRemoteHasher($this->hasher(static function () use (&$asked): string {
-            ++$asked;
+        $asked = [];
+        $client = $this->client()->setRemoteHasher($this->hasher(
+            static function (SftpClient $client, string $path) use (&$asked): string {
+                $asked[] = $path;
 
-            return '';
-        }));
+                return hash('sha256', 'OURS');
+            },
+        ));
 
         $client->uploadDirectory($local, '/uploads', onConflict: $onConflict, bestEffort: true);
 
-        self::assertSame(0, $asked);
+        self::assertCount(1, $asked);
+        self::assertNotSame(self::FINAL, $asked[0]);
         self::assertSame('OTHER', $this->fixture->readRemote(self::FINAL));
+    }
+
+    // ─── a remote hasher compares before the file is moved (#83) ───────
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function checkedMethods(): iterable
+    {
+        yield 'upload()' => ['upload'];
+        yield 'resumeUpload()' => ['resumeUpload'];
+    }
+
+    /**
+     * The method, and what the destination holds before the call (false:
+     * nothing is there).
+     *
+     * @return iterable<string, array{string, string|false}>
+     */
+    public static function checkedUploads(): iterable
+    {
+        foreach (self::checkedMethods() as $name => [$method]) {
+            yield $name . ' onto an existing file' => [$method, 'OLD'];
+            yield $name . ' onto a new path' => [$method, false];
+        }
+    }
+
+    #[DataProvider('checkedUploads')]
+    public function testAChecksumMismatchLeavesTheDestinationAsItWas(string $method, string|false $before): void
+    {
+        if ($before !== false) {
+            $this->fixture->writeRemote(self::FINAL, $before);
+        }
+        $progress = new RecordingProgressListener();
+        $client = $this->client()->setRemoteHasher($this->hasher(static fn(): string => str_repeat('0', 64)));
+
+        $error = $this->sendExpectingFailure($method, 'NEW-CONTENT', $progress, $client);
+
+        self::assertStringStartsWith('Checksum mismatch (sha256) for ' . self::FINAL . ': ', $error->getMessage());
+        self::assertSame($before, $this->fixture->readRemote(self::FINAL));
+        self::assertSame($before === false ? [] : ['dest.bin'], $this->entries());
+        self::assertSame(['started', 'progress', 'failed'], $progress->eventNames());
+    }
+
+    #[DataProvider('checkedUploads')]
+    public function testAsksTheHasherAboutThePartialBeforeTheDestinationChanges(
+        string $method,
+        string|false $before,
+    ): void {
+        if ($before !== false) {
+            $this->fixture->writeRemote(self::FINAL, $before);
+        }
+        $asked = [];
+        $client = $this->client()->setRemoteHasher($this->hasher(
+            function (SftpClient $client, string $path) use (&$asked): string {
+                $asked[] = [$path, $this->fixture->readRemote(self::FINAL)];
+
+                return $this->digestOf($path);
+            },
+        ));
+
+        $this->send($method, 'NEW-CONTENT', client: $client);
+
+        self::assertCount(1, $asked);
+        self::assertMatchesRegularExpression(self::PARTIAL, $asked[0][0]);
+        self::assertSame($before, $asked[0][1]);
+        self::assertSame('NEW-CONTENT', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function bestEffortModes(): iterable
+    {
+        yield 'stopping at the first failure' => [false];
+        yield 'best effort' => [true];
+    }
+
+    #[DataProvider('bestEffortModes')]
+    public function testUploadDirectoryNeverPlacesAFileThatFailsItsChecksum(bool $bestEffort): void
+    {
+        $local = $this->localTree('good.txt', 'bad.txt');
+        $this->fixture->writeRemote('/uploads/good.txt', 'OLD');
+        $this->fixture->writeRemote('/uploads/bad.txt', 'OLD');
+        $client = $this->client()->setRemoteHasher($this->hasher(
+            fn(SftpClient $client, string $path): string => str_contains($path, 'bad.txt')
+                ? str_repeat('0', 64)
+                : $this->digestOf($path),
+        ));
+
+        try {
+            $result = $client->uploadDirectory($local, '/uploads', bestEffort: $bestEffort);
+            self::assertTrue($bestEffort, 'expected a TransferException');
+            self::assertSame(1, $result->filesTransferred);
+            self::assertCount(1, $result->failures);
+            self::assertSame($local . '/bad.txt', $result->failures[0]->path);
+            self::assertStringStartsWith('Checksum mismatch', $result->failures[0]->reason);
+            self::assertSame('OURS', $this->fixture->readRemote('/uploads/good.txt'));
+        } catch (TransferException $e) {
+            self::assertFalse($bestEffort, $e->getMessage());
+            self::assertStringStartsWith('Checksum mismatch', $e->getMessage());
+        }
+
+        self::assertSame('OLD', $this->fixture->readRemote('/uploads/bad.txt'));
+        self::assertSame(['bad.txt', 'good.txt'], $this->entries());
+    }
+
+    public function testWithAtomicUploadsOffUploadChecksTheDestinationItself(): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $asked = [];
+        $client = $this->client()->disableAtomicUploads()->setRemoteHasher($this->hasher(
+            static function (SftpClient $client, string $path) use (&$asked): string {
+                $asked[] = $path;
+
+                return str_repeat('0', 64);
+            },
+        ));
+
+        $error = $this->sendExpectingFailure('upload', 'NEW-CONTENT', new RecordingProgressListener(), $client);
+
+        self::assertStringStartsWith('Checksum mismatch', $error->getMessage());
+        self::assertSame([self::FINAL], $asked);
+        self::assertSame('NEW-CONTENT', $this->fixture->readRemote(self::FINAL));
+    }
+
+    public function testWithAtomicUploadsOffResumeUploadStillChecksBeforeItMovesItsPartial(): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $client = $this->client()->disableAtomicUploads()
+            ->setRemoteHasher($this->hasher(static fn(): string => str_repeat('0', 64)));
+
+        $this->sendExpectingFailure('resumeUpload', 'NEW-CONTENT', new RecordingProgressListener(), $client);
+
+        self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+    }
+
+    /**
+     * @return iterable<string, array{?int}>
+     */
+    public static function offsetsOntoAStalePartial(): iterable
+    {
+        yield 'null offset' => [null];
+        yield 'explicit offset' => [4];
+    }
+
+    /** The partial of an older version of the local file: appending to it cannot repair it. */
+    #[DataProvider('offsetsOntoAStalePartial')]
+    public function testResumeUploadDeletesAPartialThatFailsItsChecksum(?int $offset): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'GOOD-OLD');
+        $this->fixture->writeRemote('/uploads/.dest.bin.resume', 'QQQQ');
+        $local = $this->fixture->rootDir . '/local.txt';
+        file_put_contents($local, 'NEW content');
+        $client = $this->client()->setRemoteHasher(new RedownloadRemoteHasher());
+
+        try {
+            $client->resumeUpload($local, self::FINAL, $offset);
+            self::fail('expected a checksum mismatch');
+        } catch (TransferException $e) {
+            self::assertStringStartsWith('Checksum mismatch', $e->getMessage());
+        }
+        self::assertSame('GOOD-OLD', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+
+        $client->resumeUpload($local, self::FINAL);
+
+        self::assertSame('NEW content', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+    }
+
+    public function testResumeUploadKeepsItsPartialWhenTheHasherFails(): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        // Worded like a mismatch: the message must not decide what happens.
+        $failure = new TransferException('Checksum service is unavailable');
+        $client = $this->client()->setRemoteHasher($this->hasherThatFailsOnce($failure));
+
+        $error = $this->sendExpectingFailure('resumeUpload', 'NEW-CONTENT', new RecordingProgressListener(), $client);
+
+        self::assertSame($failure, $error);
+        self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
+        self::assertSame($this->leftAfterAFailure('resumeUpload', 'NEW-CONTENT'), $this->hiddenEntries());
+
+        $next = new RecordingProgressListener();
+        $this->send('resumeUpload', 'NEW-CONTENT', $next, client: $client);
+
+        self::assertSame(['started', 'completed'], $next->eventNames());
+        self::assertSame('NEW-CONTENT', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+    }
+
+    public function testResumeUploadKeepsItsPartialWhenTheAlgorithmIsUnknown(): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $client = $this->client()->setRemoteHasher(new RedownloadRemoteHasher('no-such-algorithm'));
+
+        $error = $this->sendExpectingFailure('resumeUpload', 'NEW-CONTENT', new RecordingProgressListener(), $client);
+
+        self::assertStringContainsString('is not supported', $error->getMessage());
+        self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
+        self::assertSame($this->leftAfterAFailure('resumeUpload', 'NEW-CONTENT'), $this->hiddenEntries());
+    }
+
+    public function testResumeUploadAsksAgainAfterARetriedHasherFailure(): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $this->fixture->writeRemote('/uploads/.dest.bin.resume', 'NEW-');
+        $local = $this->fixture->rootDir . '/local.txt';
+        file_put_contents($local, 'NEW-CONTENT');
+        $client = $this->client()->setRemoteHasher($this->hasherThatFailsOnce(
+            new TransferException('Failed to copy the file to hash it'),
+            $asked,
+        ));
+
+        $client->resumeUpload($local, self::FINAL, 4);
+
+        self::assertSame(2, $asked);
+        self::assertSame('NEW-CONTENT', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+    }
+
+    public function testUploadLeavesTheDestinationAloneWhenTheHasherFails(): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $failure = new TransferException('The hasher is unavailable');
+        $progress = new RecordingProgressListener();
+        $client = $this->client()->setRemoteHasher($this->hasher(static fn(): string => throw $failure));
+
+        $error = $this->sendExpectingFailure('upload', 'NEW-CONTENT', $progress, $client);
+
+        self::assertSame($failure, $error);
+        self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+        self::assertSame(['started', 'progress', 'failed'], $progress->eventNames());
+    }
+
+    #[DataProvider('policiesThatKeep')]
+    public function testUploadDirectoryRetriesAFailedHashWithoutMeetingItsOwnFile(ConflictPolicy $onConflict): void
+    {
+        $local = $this->localTree('dest.bin');
+        $client = $this->client()->setRemoteHasher($this->hasherThatFailsOnce(
+            new TransferException('Failed to copy the file to hash it'),
+            $asked,
+        ));
+
+        $result = $client->uploadDirectory($local, '/uploads', onConflict: $onConflict);
+
+        self::assertSame(2, $asked);
+        self::assertSame(1, $result->filesTransferred);
+        self::assertSame([], $result->skipped);
+        self::assertSame([], $result->failures);
+        self::assertSame('OURS', $this->fixture->readRemote(self::FINAL));
+        self::assertSame(['dest.bin'], $this->entries());
+    }
+
+    #[DataProvider('checkedMethods')]
+    public function testAWrongSizeIsReportedWithoutAskingTheHasher(string $method): void
+    {
+        $this->sizeError = 1;
+        $asked = 0;
+        $client = $this->client()->enableFileSizeVerification()->setRemoteHasher($this->hasher(
+            static function () use (&$asked): string {
+                ++$asked;
+
+                return '';
+            },
+        ));
+
+        $error = $this->sendExpectingFailure($method, 'NEW-CONTENT', new RecordingProgressListener(), $client);
+
+        self::assertStringStartsWith('File size mismatch', $error->getMessage());
+        self::assertSame(0, $asked);
     }
 
     // ─── helpers ───────────────────────────────────────────────────────
@@ -680,7 +963,7 @@ final class AtomicReplaceTest extends TestCase
         );
     }
 
-    /** @param \Closure(): string $digest */
+    /** @param \Closure(SftpClient, string): string $digest */
     private function hasher(\Closure $digest): RemoteHasherInterface
     {
         return new class ($digest) implements RemoteHasherInterface {
@@ -693,9 +976,28 @@ final class AtomicReplaceTest extends TestCase
 
             public function hash(SftpClient $client, string $remotePath): string
             {
-                return ($this->digest)();
+                return ($this->digest)($client, $remotePath);
             }
         };
+    }
+
+    /** A hasher that throws `$failure` when first asked and answers with the file's digest after that. */
+    private function hasherThatFailsOnce(TransferException $failure, ?int &$asked = null): RemoteHasherInterface
+    {
+        $asked = 0;
+
+        return $this->hasher(function (SftpClient $client, string $path) use ($failure, &$asked): string {
+            if (++$asked === 1) {
+                throw $failure;
+            }
+
+            return $this->digestOf($path);
+        });
+    }
+
+    private function digestOf(string $remotePath): string
+    {
+        return hash('sha256', (string) $this->fixture->readRemote($remotePath));
     }
 
     /** Refuse every rename of a source matching `$source` onto `$target`. */
@@ -741,8 +1043,9 @@ final class AtomicReplaceTest extends TestCase
         string $content,
         ?RecordingProgressListener $progress = null,
         ?CapturingLogger $logger = null,
+        ?SftpClient $client = null,
     ): void {
-        $client = $this->client();
+        $client ??= $this->client();
         if ($logger !== null) {
             $client->setLogger($logger);
         }
@@ -775,9 +1078,10 @@ final class AtomicReplaceTest extends TestCase
         string $method,
         string $content,
         RecordingProgressListener $progress,
+        ?SftpClient $client = null,
     ): TransferException {
         try {
-            $this->send($method, $content, $progress);
+            $this->send($method, $content, $progress, client: $client);
         } catch (TransferException $e) {
             return $e;
         }

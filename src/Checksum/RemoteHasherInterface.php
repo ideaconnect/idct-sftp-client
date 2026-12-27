@@ -36,6 +36,11 @@ interface RemoteHasherInterface
     /**
      * Compute the lowercase-hex digest of `$remotePath` on the server.
      *
+     * During an upload `$remotePath` is not the destination but the
+     * partial, a hidden file in the same directory that is moved there
+     * once the digests match. With atomic uploads off, `upload()` passes
+     * the destination.
+     *
      * @throws \IDCT\Networking\Ssh\Exception\TransferException on any failure
      */
     public function hash(SftpClient $client, string $remotePath): string;

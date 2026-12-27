@@ -318,7 +318,9 @@ $client->enableFileSizeVerification();           // post-transfer size check
 `upload()` is atomic by default: the bytes land in a hidden
 `.{basename}.partial-{uuid}` sibling, then `ssh2_sftp_rename`s onto the
 final path. Mid-transfer failures are best-effort cleaned up; nothing
-half-written ever appears at the destination filename.
+half-written ever appears at the destination filename. With a
+[remote hasher](#checksum-verification) the partial is compared before
+that move, so a file that fails the checksum never appears there either.
 
 Replacing an existing file takes more than that rename on most servers.
 A stock OpenSSH server (like any server that speaks SFTP version 3)
@@ -377,6 +379,8 @@ Behaviour:
   On success the partial is renamed onto the final path. **On failure
   the partial is preserved** so the next call can pick up where this
   one left off — opposite of atomic upload, which unlinks the partial.
+  A [checksum](#checksum-verification) mismatch is the exception: the
+  partial is deleted, and the next call sends the whole file.
   With an offset above 0, detected or given, a partial that is shorter
   than the offset or longer than the local file is refused with
   `ConfigurationException` before anything is sent; `offset: 0` uploads
@@ -393,7 +397,7 @@ Behaviour:
 
 > **Verified by Behat:**
 > [`atomic-and-resume.feature`](tests/functional/features/atomic-and-resume.feature)
-> (atomic round-trip, **replacing an existing file with `upload()` / `uploadStream()` / `resumeUpload()`**, **an upload onto a directory leaves it alone**, resume from server-side partial, resume download into a partial local, noop when already complete, **resume upload with explicit `offset:` arg**, **resume upload refuses an offset beyond the partial**, **resume download with explicit `offset:` onto a longer local file**),
+> (atomic round-trip, **replacing an existing file with `upload()` / `uploadStream()` / `resumeUpload()`**, **an upload onto a directory leaves it alone**, resume from server-side partial, resume download into a partial local, noop when already complete, **resume upload with explicit `offset:` arg**, **resume upload refuses an offset beyond the partial**, **resume download with explicit `offset:` onto a longer local file**, **a failed checksum leaves the existing file in place after `upload()` and `resumeUpload()`**),
 > [`directory-policies.feature → uploadDirectory with onConflict=Overwrite replaces pre-existing remote files`](tests/functional/features/directory-policies.feature),
 > [`readme.feature → disableAtomicUploads writes the destination directly (no partial)`](tests/functional/features/readme.feature).
 > **Unit tests:** [`AtomicUploadAndResumeTest`](tests/unit/AtomicUploadAndResumeTest.php),
@@ -675,6 +679,13 @@ $client->setRemoteHasher(new RedownloadRemoteHasher('sha256'));
 // throw TransferException on mismatch.
 $client->upload('/local/critical.bin', '/remote/critical.bin');
 ```
+
+Uploads are compared before the file is moved onto the destination, so a
+file that fails is never there, and an existing file stays as it was. The
+hasher is given the path of the partial (`.{basename}.partial-{uuid}` or
+`.{basename}.resume`, in the destination's directory). With
+[atomic uploads](#atomic-uploads--resume) off, `upload()` writes the
+destination itself: it is compared there, and a wrong file stays.
 
 `resumeDownload()` also compares a file that is already complete. That is
 one hash per call; with `RedownloadRemoteHasher` it is a full download

@@ -6,6 +6,8 @@ namespace IDCT\Networking\Ssh\Tests;
 
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Checksum\RedownloadRemoteHasher;
+use IDCT\Networking\Ssh\Checksum\RemoteHasherInterface;
 use IDCT\Networking\Ssh\Directory\ConflictPolicy;
 use IDCT\Networking\Ssh\Directory\DirectoryFailure;
 use IDCT\Networking\Ssh\Directory\DownloadResult;
@@ -25,6 +27,7 @@ use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
 use IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper;
+use IDCT\Networking\Ssh\Tests\Support\RecordingProgressListener;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -54,6 +57,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(\IDCT\Networking\Ssh\Transfer\StreamCopier::class)]
 #[UsesClass(AuthMode::class)]
 #[UsesClass(Credentials::class)]
+#[UsesClass(RedownloadRemoteHasher::class)]
 #[UsesClass(NoRetryPolicy::class)]
 #[UsesClass(DirectoryFailure::class)]
 #[UsesClass(DownloadResult::class)]
@@ -690,6 +694,51 @@ final class DeadSessionTest extends TestCase
         }
     }
 
+    // ─── uploads: a drop inside the hash ──────────────────────────────
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function checkedMethods(): iterable
+    {
+        yield 'upload()' => ['upload'];
+        yield 'resumeUpload()' => ['resumeUpload'];
+    }
+
+    #[DataProvider('checkedMethods')]
+    public function testUploadArrivesWhenTheSessionDropsInsideTheHash(string $method): void
+    {
+        $this->fixture->writeRemote('/source.txt', 'payload');
+        $this->fixture->writeRemote('/x.txt', 'old');
+        $client = $this->client()->setRemoteHasher($this->hasherAcrossADrop());
+        $progress = new RecordingProgressListener();
+
+        $client->$method($this->fixture->rootDir . '/source.txt', '/x.txt', progress: $progress);
+
+        self::assertSame('payload', $this->fixture->readRemote('/x.txt'));
+        self::assertSame(2, $this->sessions);
+        self::assertSame(['started', 'progress', 'completed'], $progress->eventNames());
+    }
+
+    #[DataProvider('checkedMethods')]
+    public function testAMismatchAfterADropInsideTheHashLeavesNoPartialBehind(string $method): void
+    {
+        $this->fixture->writeRemote('/source.txt', 'payload');
+        $this->fixture->writeRemote('/x.txt', 'old');
+        $client = $this->client()->setRemoteHasher($this->hasherAcrossADrop(str_repeat('0', 64)));
+
+        try {
+            $client->$method($this->fixture->rootDir . '/source.txt', '/x.txt');
+            self::fail('expected a checksum mismatch');
+        } catch (TransferException $e) {
+            self::assertStringStartsWith('Checksum mismatch', $e->getMessage());
+        }
+
+        self::assertSame(2, $this->sessions);
+        self::assertSame('old', $this->fixture->readRemote('/x.txt'));
+        self::assertSame(['.', '..', 'source.txt', 'x.txt'], scandir($this->fixture->rootDir));
+    }
+
     // ─── removeDirectoryTree() ────────────────────────────────────────
 
     #[DataProvider('dropsInsideTheListing')]
@@ -1116,6 +1165,35 @@ final class DeadSessionTest extends TestCase
     private function dropSession(): void
     {
         FakeSftpStreamWrapper::$deadHandles[$this->sessions] = true;
+    }
+
+    /**
+     * A RedownloadRemoteHasher that finds the session dropped when it is
+     * first asked. It answers `$answer` in place of the digest when set.
+     */
+    private function hasherAcrossADrop(?string $answer = null): RemoteHasherInterface
+    {
+        return new class ($this->dropSession(...), $answer) implements RemoteHasherInterface {
+            private bool $dropped = false;
+
+            public function __construct(private readonly \Closure $drop, private readonly ?string $answer) {}
+
+            public function algorithm(): string
+            {
+                return 'sha256';
+            }
+
+            public function hash(SftpClient $client, string $remotePath): string
+            {
+                if (! $this->dropped) {
+                    $this->dropped = true;
+                    ($this->drop)();
+                }
+                $digest = (new RedownloadRemoteHasher())->hash($client, $remotePath);
+
+                return $this->answer ?? $digest;
+            }
+        };
     }
 
     /** Ends the session right before the `$nth` `$call` for `$path`; that call fails already. */
