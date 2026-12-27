@@ -503,24 +503,21 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         $this->log('info', 'SSH connect attempt', ['mode' => $this->credentials->getMode()->name]);
 
-        $this->retry('connect', fn(): true => $this->doConnect());
+        $this->retry('connect', static fn(): true => true, connect: true);
 
         return $this;
     }
 
     /**
-     * Actual connect machinery. Reads its inputs from the stored connect-args
-     * properties so {@see retry()} can re-run it on lazy reconnect without
-     * needing to re-thread arguments.
-     *
-     * Returns true on success so the closure in {@see connect()} has a value
-     * to return; the meaningful side effects are assigning $sshSession +
-     * $sftp on the instance.
+     * Actual connect machinery, run by {@see retry()} for connect() and for
+     * each reconnect. Reads its inputs from the stored connect-args
+     * properties, so a reconnect needs no arguments, and assigns $sshSession
+     * + $sftp on the instance.
      */
-    private function doConnect(): true
+    private function doConnect(): void
     {
         // Read the connection scope into locals up-front; the public connect()
-        // is the only caller and always sets these, but we use defensive
+        // always sets these before retry() can get here, but we use defensive
         // throws (rather than assert()) so PHPStan can narrow the types.
         $credentials = $this->credentials;
         $host = $this->host;
@@ -602,8 +599,6 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $this->sftp = $sftp;
         $this->loginDirectory = null;
         $this->log('info', 'SSH connect ok');
-
-        return true;
     }
 
     /**
@@ -2184,11 +2179,6 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             // File (or symlink-to-file under Follow): apply conflict
             // policy first, then send it.
             try {
-                // A failed reconnect leaves no session. Without this check,
-                // the upload would wait through the whole retry policy for
-                // every file that is left.
-                $this->requireSftp();
-
                 // See the directory branch above: computed inside the
                 // try so that a rejected path becomes this file's own
                 // failure, not an abort of the whole call.
@@ -2197,7 +2187,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 // file", or the upload overwrites what Skip and Fail keep.
                 $mayReplace = $onConflict === ConflictPolicy::Overwrite;
                 $exists = ! $mayReplace
-                    && $this->retryRead('uploadDirectory', fn(): array|false => $this->statRemote($prefixedPath)) !== false;
+                    && $this->retry('uploadDirectory', fn(): array|false => $this->statRemote($prefixedPath)) !== false;
                 // A file that appears during the upload is the same conflict.
                 // The check above stays outside the retry: a second attempt
                 // may find what the first one wrote.
@@ -2242,7 +2232,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function ensureRemoteDirectory(string $path, bool $recursive): bool
     {
-        return $this->retryRead('uploadDirectory', function () use ($path, $recursive): bool {
+        return $this->retry('uploadDirectory', function () use ($path, $recursive): bool {
             if ($this->statRemote($path) !== false
                 || $this->ssh2->sftpMkdir($this->requireSftp(), $path, 0o755, $recursive)) {
                 return true;
@@ -2373,7 +2363,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * last. A link to one of them is a cycle. Any other link to a directory
      * is entered, also when the walk has been in that directory before.
      *
-     * Every read goes through {@see retryRead()} on its own, so a session
+     * Every read goes through {@see retry()} on its own, so a session
      * that drops between two entries is revived and the walk goes on with
      * the entry it had reached.
      *
@@ -2385,21 +2375,21 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     {
         // Resolved inside the generator, so that a dropped session is retried.
         if ($inside === [] && $symlinks === SymlinkPolicy::Follow) {
-            $root = $this->retryRead('walk', fn(): ?string => $this->resolveRemote($remoteDir));
+            $root = $this->retry('walk', fn(): ?string => $this->resolveRemote($remoteDir));
             $inside = [$root ?? rtrim($remoteDir, '/')];
         }
         $current = $inside === [] ? '' : $inside[\count($inside) - 1];
         $remoteDir = rtrim($remoteDir, '/');
 
-        foreach ($this->retryRead('walk', fn(): array => $this->getFileList($remoteDir === '' ? '/' : $remoteDir)) as $name) {
+        foreach ($this->retry('walk', fn(): array => $this->getFileList($remoteDir === '' ? '/' : $remoteDir)) as $name) {
             $path = $remoteDir . '/' . $name;
-            $type = $this->retryRead('walk', fn(): EntryType => $this->entryType($path));
+            $type = $this->retry('walk', fn(): EntryType => $this->entryType($path));
 
             // Symlink + Follow: resolve via sftpStat (follows the link),
             // re-classify by the target's mode bits, descend through the
             // link path when the target is a directory.
             if ($type === EntryType::Symlink && $symlinks === SymlinkPolicy::Follow) {
-                $targetStat = $this->retryRead('walk', fn(): array|false => $this->statRemote($path));
+                $targetStat = $this->retry('walk', fn(): array|false => $this->statRemote($path));
                 if ($targetStat === false || ! isset($targetStat['mode'])) {
                     // Dangling or unreadable target — preserve the symlink
                     // entry so the caller can see what was there.
@@ -2415,7 +2405,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 };
 
                 if ($targetType === EntryType::Directory) {
-                    $target = $this->retryRead('walk', fn(): ?string => $this->resolveRemote($path));
+                    $target = $this->retry('walk', fn(): ?string => $this->resolveRemote($path));
                     // No link resolves to itself: a server that answers so
                     // does not resolve links, and cycles would go unseen.
                     if ($target === null || $target === $current . '/' . $name) {
@@ -2465,7 +2455,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
             $size = null;
             if ($type === EntryType::File) {
-                $size = $this->retryRead('walk', fn(): ?int => $this->statSize($path));
+                $size = $this->retry('walk', fn(): ?int => $this->statSize($path));
             }
             yield new RemoteEntry($path, $type, $size);
         }
@@ -2507,7 +2497,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * Recursive worker for downloadDirectory(). Pre-order: create local
      * subdir, then download files within, then recurse into nested dirs.
      *
-     * The listing and each classification go through {@see retryRead()};
+     * The listing and each classification go through {@see retry()};
      * the files bring their own retry with {@see download()}.
      *
      * @param list<string> $skipped
@@ -2527,7 +2517,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         array &$skipped,
         array &$failures,
     ): void {
-        $names = $this->retryRead('downloadDirectory', fn(): array => $this->getFileList($remoteDir === '' ? '/' : $remoteDir));
+        $names = $this->retry('downloadDirectory', fn(): array => $this->getFileList($remoteDir === '' ? '/' : $remoteDir));
         foreach ($names as $name) {
             $remotePath = $remoteDir . '/' . $name;
             // $localPath is handed to download() as is (it applies the
@@ -2536,7 +2526,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             $localTarget = $this->prefixedLocal($localPath);
 
             try {
-                $type = $this->retryRead('downloadDirectory', fn(): EntryType => $this->entryType($remotePath));
+                $type = $this->retry('downloadDirectory', fn(): EntryType => $this->entryType($remotePath));
             } catch (\Throwable $e) {
                 if (! $bestEffort) {
                     throw $e;
@@ -2825,40 +2815,60 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * session state (`$this->sshSession`, `$this->sftp`,
      * `$this->doConnect()`) that a pure-static collaborator can't carry.
      *
-     * Decision flow:
-     * - If $operation throws an exception classified as never-retry
-     *   (auth, config, path validation, refused host key), propagate
-     *   immediately.
+     * An attempt opens a session first when one is due, then runs
+     * $operation. A session is due at the first attempt of `connect()`, and
+     * after an attempt that left the session dead. It stays due until
+     * doConnect() has opened it, so a failed reconnect is a failed attempt
+     * like any other.
+     *
+     * Decision flow after a failed attempt:
+     * - If the exception is classified as never-retry (auth, config, path
+     *   validation, refused host key), propagate immediately.
+     * - If there is no session and none is due, propagate as well: the
+     *   client never connected, was closed, or an earlier call used the
+     *   policy up on the reconnect. Waiting cannot help. This looks at the
+     *   session now and not at the start of the loop, because a remote
+     *   hasher or a progress listener can use the client, and lose its
+     *   session, inside $operation.
      * - Otherwise ask the policy for the next delay. 0 means "give up";
      *   propagate the most recent exception.
      * - Then ask $mayRetry, when given. false means the operation cannot
-     *   run again (the caller's stream moved and cannot seek back, or a
-     *   read has no session left, see {@see retryRead()}); propagate the
-     *   most recent exception, as when the policy gives up.
-     * - Before sleeping, if a session is established but ping() reports it
-     *   dead, run a one-shot doConnect() to revive it. If that itself
-     *   throws, propagate (the retry policy still bounds total attempts via
-     *   maxRetries, so we can't loop forever).
-     * - Sleep, then re-invoke $operation.
+     *   run again (the caller's stream moved and cannot seek back);
+     *   propagate the most recent exception, as when the policy gives up.
+     * - If ping() reports the session dead, drop it: a new one is due.
+     * - Sleep, then make the next attempt.
      *
-     * The "lazy reconnect" branch is naturally skipped during the initial
-     * `connect()` (no session yet) and during the first retry of `connect`
-     * (we are connect, that's the whole point).
+     * When the policy gives up on a reconnect, the client is left without a
+     * session until `connect()` is called.
      *
      * @template T
      * @param \Closure(): T $operation
      * @param (\Closure(): bool)|null $mayRetry asked before each retry the policy allows;
      *        false rethrows the attempt's exception
+     * @param bool $connect whether a session has to be opened before the next attempt
      * @return T
      */
-    private function retry(string $opName, \Closure $operation, ?\Closure $mayRetry = null): mixed
-    {
+    private function retry(
+        string $opName,
+        \Closure $operation,
+        ?\Closure $mayRetry = null,
+        bool $connect = false,
+    ): mixed {
         $attempt = 0;
         while (true) {
             try {
+                if ($connect) {
+                    $this->doConnect();
+                    // Only now: a connect that threw is still due.
+                    $connect = false;
+                }
+
                 return $operation();
             } catch (SshException $e) {
                 if (! RetryClassifier::isRetryable($e)) {
+                    throw $e;
+                }
+                if ($this->sshSession === null && ! $connect) {
                     throw $e;
                 }
                 $attempt++;
@@ -2878,38 +2888,19 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     'reason' => $e->getMessage(),
                 ]);
 
-                // Lazy reconnect: if a session was up and is now dead, revive it
-                // before retrying. doConnect() runs OUTSIDE the retry wrapper to
-                // avoid recursion; a reconnect failure propagates and ends the loop.
-                if ($this->sshSession !== null && ! $this->ping()) {
+                // Lazy reconnect: the next attempt opens the new session, after
+                // the delay. A server that is away needs that time to come back.
+                if (! $connect && ! $this->ping()) {
                     $this->log('warning', 'session looks dead, reconnecting');
                     $this->sftp = null;
                     $this->sshSession = null;
-                    $this->doConnect();
+                    $connect = true;
                 }
 
                 // $delayMs is > 0 here (the === 0 branch above returned).
                 usleep($delayMs * 1000);
             }
         }
-    }
-
-    /**
-     * {@see retry()} for one read of a directory operation (a listing, a
-     * classification, a stat).
-     *
-     * Gives up at once when there is no session left: that is the state a
-     * failed reconnect leaves behind, and retry() reconnects only a session
-     * it has. Without this, every remaining entry of a best-effort download
-     * would sleep through the whole policy before it fails.
-     *
-     * @template T
-     * @param \Closure(): T $operation
-     * @return T
-     */
-    private function retryRead(string $opName, \Closure $operation): mixed
-    {
-        return $this->retry($opName, $operation, fn(): bool => $this->sshSession !== null);
     }
 
     /**
