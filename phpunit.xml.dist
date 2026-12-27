@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd" bootstrap="tests/bootstrap.php" colors="true" cacheDirectory="var/phpunit" executionOrder="random" resolveDependencies="true" failOnWarning="true" failOnRisky="true" failOnDeprecation="true" failOnNotice="true" beStrictAboutOutputDuringTests="true" beStrictAboutChangesToGlobalState="true" beStrictAboutCoverageMetadata="true">
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd" bootstrap="tests/bootstrap.php" colors="true" cacheDirectory="var/phpunit" executionOrder="random" resolveDependencies="true" failOnWarning="true" failOnRisky="true" failOnDeprecation="true" failOnNotice="true" beStrictAboutOutputDuringTests="true" beStrictAboutChangesToGlobalState="true" beStrictAboutCoverageMetadata="true" controlGarbageCollector="true">
+  <!-- controlGarbageCollector: PHPUnit collects reference cycles between two
+       tests, and PHP never does inside one. Without it an SftpClient that an
+       earlier test left in a cycle can be destroyed in a later test, whose
+       coverage then includes the destructor: risky, and red with failOnRisky. -->
   <testsuites>
     <testsuite name="unit">
       <directory>tests/unit</directory>
