@@ -49,7 +49,8 @@ final class FakeSftpStreamWrapper
      * Runs before each `lstat`, `stat`, `opendir`, `readdir`, `open` and
      * `read`, with that name and the URI. A test ends the session from it
      * (see {@see $deadHandles}) at the call it picks; that call then fails
-     * already. It runs before an open stream's `fstat` as well.
+     * already. It runs before an open stream's `fstat` as well, and as
+     * `openAnswer` once an open has reached the file.
      *
      * @var (\Closure(string, string): void)|null
      */
@@ -111,6 +112,13 @@ final class FakeSftpStreamWrapper
             $this->ensureParent($local);
         }
         $this->handle = @fopen($local, $mode);
+        // The answer comes back over the same session: a drop at
+        // `openAnswer` loses it after the file was created.
+        if (self::fails('openAnswer', $path)) {
+            $this->stream_close();
+
+            return false;
+        }
 
         return $this->handle !== false;
     }

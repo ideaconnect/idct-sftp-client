@@ -469,6 +469,29 @@
   - A host key that cannot be read is still a plain `ConnectionException`
     and still retried.
 
+* An upload whose SSH session drops no longer leaves its
+  `.{basename}.partial-{hex}` file on the server (#85). The client tried
+  to delete it over the session that had just died, and the retry then
+  wrote a partial of its own. The client now deletes it on the new
+  session, before the next attempt sends anything.
+  - Who sees a change: callers with atomic uploads (the default) whose
+    session drops during an upload. 1.0.2 left one hidden
+    `.{basename}.partial-{hex}` file for every drop, also when the call
+    returned normally, and logged nothing.
+  - A partial that stays on the server is logged now, as
+    `SFTP partial cleanup failed` at `warning`: when no attempt follows
+    the drop, and when the server refuses the delete. A refused delete
+    was silent too.
+  - A delete that answers `false` costs a stat of the partial, and a
+    `REALPATH .` when that stat says nothing: a file that is not there
+    gets the same `false` as a refused delete. A server that refuses
+    `REALPATH` looks like a dropped session to this check: there a failed
+    upload logs the warning also for a partial that was never created.
+  - Files that earlier versions left are not deleted. Look for hidden
+    names with `.partial-` and eight hex digits.
+  - Unchanged: uploads with atomic uploads off, and the `.resume` partial
+    of `resumeUpload()`, which is kept for the next call.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`
