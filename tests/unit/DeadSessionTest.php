@@ -26,6 +26,7 @@ use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
 use IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper;
 use IDCT\Networking\Ssh\Tests\Support\RecordingProgressListener;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
@@ -99,9 +100,16 @@ final class DeadSessionTest extends TestCase
     /** @var array<string, true> remote paths a live server cannot stat */
     private array $unstatable = [];
 
+    private bool $serverRefusesDeletes = false;
+
+    private ?\Throwable $deleteThrows = null;
+
+    private CapturingLogger $logger;
+
     protected function setUp(): void
     {
         $this->fixture = new SftpFixture();
+        $this->logger = new CapturingLogger();
         // A server does not create the parents of a file it is asked to write.
         FakeSftpStreamWrapper::$createsParents = false;
         $this->ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
@@ -139,8 +147,11 @@ final class DeadSessionTest extends TestCase
             clearstatcache();
 
             // As OpenSSH's sftp-server does: an existing target is refused.
-            return ! file_exists($this->fixture->rootDir . $to)
+            $renamed = ! file_exists($this->fixture->rootDir . $to)
                 && rename($this->fixture->rootDir . $from, $this->fixture->rootDir . $to);
+
+            // As with mkdir: a drop at `sftpRenameAnswer` loses the answer.
+            return $this->answers($h, 'sftpRenameAnswer', $from) && $renamed;
         });
         $this->ssh2->method('sftpMkdir')->willReturnCallback(
             function (object $h, string $p, int $mode, bool $recursive): bool {
@@ -154,10 +165,16 @@ final class DeadSessionTest extends TestCase
                 return $this->answers($h, 'sftpMkdirAnswer', $p) && $made;
             },
         );
-        $this->ssh2->method('sftpUnlink')->willReturnCallback(
-            fn(object $h, string $p): bool => $this->answers($h, 'sftpUnlink', $p)
-                && @unlink($this->fixture->rootDir . $p),
-        );
+        $this->ssh2->method('sftpUnlink')->willReturnCallback(function (object $h, string $p): bool {
+            if (! $this->answers($h, 'sftpUnlink', $p)) {
+                return false;
+            }
+            if ($this->deleteThrows !== null) {
+                throw $this->deleteThrows;
+            }
+
+            return ! $this->serverRefusesDeletes && @unlink($this->fixture->rootDir . $p);
+        });
         $this->ssh2->method('sftpRmdir')->willReturnCallback(
             fn(object $h, string $p): bool => $this->answers($h, 'sftpRmdir', $p)
                 && @rmdir($this->fixture->rootDir . $p),
@@ -1152,12 +1169,305 @@ final class DeadSessionTest extends TestCase
         }
     }
 
+    // ─── uploads: the partial of a dropped session (#85) ──────────────
+
+    /**
+     * The four calls that send through a partial of their own.
+     *
+     * @return iterable<string, array{string, ?ConflictPolicy}>
+     */
+    public static function uploadsThroughAPartial(): iterable
+    {
+        yield 'upload()' => ['upload', null];
+        yield 'uploadStream()' => ['uploadStream', null];
+        yield 'uploadDirectory() with Overwrite' => ['uploadDirectory', ConflictPolicy::Overwrite];
+        yield 'uploadDirectory() with Skip' => ['uploadDirectory', ConflictPolicy::Skip];
+    }
+
+    /**
+     * @return iterable<string, array{string, ?ConflictPolicy, int}>
+     */
+    public static function uploadsCutInTheCopy(): iterable
+    {
+        foreach (self::uploadsThroughAPartial() as $call => [$method, $onConflict]) {
+            yield $call . ', cut once' => [$method, $onConflict, 1];
+            yield $call . ', cut in two attempts' => [$method, $onConflict, 2];
+        }
+    }
+
+    #[DataProvider('uploadsCutInTheCopy')]
+    public function testACutUploadArrivesAndLeavesNoPartial(
+        string $method,
+        ?ConflictPolicy $onConflict,
+        int $cuts,
+    ): void {
+        $this->plantPayload();
+
+        $this->send($this->client()->setChunkSize(4), $method, $onConflict, $this->dropInTheCopy($cuts));
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame([], $this->hidden());
+        self::assertSame([], $this->cleanupWarnings());
+        self::assertSame($cuts + 1, $this->sessions);
+    }
+
+    /** A partial is deleted before the next attempt sends: on a full quota it takes the space that one needs. */
+    #[DataProvider('uploadsCutInTheCopy')]
+    public function testThePartialIsDeletedBeforeTheNextAttemptSends(
+        string $method,
+        ?ConflictPolicy $onConflict,
+        int $cuts,
+    ): void {
+        $this->plantPayload();
+        $progress = $this->dropInTheCopy($cuts);
+
+        $this->send($this->client()->setChunkSize(4), $method, $onConflict, $progress);
+
+        self::assertSame(array_fill(0, $cuts + 1, []), $progress->hiddenAtStarted);
+    }
+
+    #[DataProvider('uploadsThroughAPartial')]
+    public function testAPartialIsStillDeletedWhenTheSessionDropsAtItsDelete(
+        string $method,
+        ?ConflictPolicy $onConflict,
+    ): void {
+        $this->plantPayload();
+        // The first delete is asked of the session the copy lost, the second
+        // of the new one.
+        $this->dropAtCall('sftpUnlink', 2);
+
+        $this->send($this->client()->setChunkSize(4), $method, $onConflict, $this->dropInTheCopy());
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame([], $this->hidden());
+        self::assertSame([], $this->cleanupWarnings());
+        self::assertSame(3, $this->sessions);
+    }
+
+    #[DataProvider('uploadsThroughAPartial')]
+    public function testAPartialWhoseOpenAnswerWasLostIsDeleted(string $method, ?ConflictPolicy $onConflict): void
+    {
+        $this->plantPayload();
+        $this->dropAtCall('openAnswer');
+
+        $this->send($this->client(), $method, $onConflict);
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame([], $this->hidden());
+        self::assertSame([], $this->cleanupWarnings());
+    }
+
+    #[DataProvider('uploadsThroughAPartial')]
+    public function testARenameWhoseAnswerWasLostIsNoCleanupFailure(string $method, ?ConflictPolicy $onConflict): void
+    {
+        $this->plantPayload();
+        $this->dropAtCall('sftpRenameAnswer');
+
+        $this->send($this->client(), $method, $onConflict);
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame([], $this->hidden());
+        self::assertSame([], $this->cleanupWarnings());
+        self::assertSame(2, $this->sessions);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function uploadsIntoAMissingDirectory(): iterable
+    {
+        yield 'upload()' => ['upload'];
+        yield 'uploadStream()' => ['uploadStream'];
+    }
+
+    /** ext-ssh2 answers the delete of a file that is not there as it answers a refused one. */
+    #[DataProvider('uploadsIntoAMissingDirectory')]
+    public function testAPartialThatWasNeverCreatedIsNoCleanupFailure(string $method): void
+    {
+        $this->plantPayload();
+
+        try {
+            $this->send($this->client(), $method, target: '/missing/a.txt');
+            self::fail('expected TransferException');
+        } catch (TransferException) {
+            self::assertSame([], $this->cleanupWarnings());
+        }
+    }
+
+    public function testARefusedDeleteAfterARefusedRenameIsLoggedOnce(): void
+    {
+        $this->plantPayload();
+        mkdir($this->fixture->rootDir . '/dst/a.txt');
+        $this->serverRefusesDeletes = true;
+
+        try {
+            $this->send($this->client(), 'upload');
+            self::fail('expected TransferException');
+        } catch (TransferException $e) {
+            self::assertStringContainsString('not a regular file', $e->getMessage());
+        }
+        $this->assertOnePartialLeftAndLogged('the server refused to delete it');
+    }
+
+    #[DataProvider('uploadsThroughAPartial')]
+    public function testADeleteTheNewSessionRefusesIsLoggedAndTheUploadStillArrives(
+        string $method,
+        ?ConflictPolicy $onConflict,
+    ): void {
+        $this->plantPayload();
+        $this->serverRefusesDeletes = true;
+
+        $this->send($this->client()->setChunkSize(4), $method, $onConflict, $this->dropInTheCopy());
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        $this->assertOnePartialLeftAndLogged('the server refused to delete it');
+    }
+
+    /**
+     * @return iterable<string, array{string, ?ConflictPolicy, string, class-string<SshException>}>
+     */
+    public static function uploadsNoAttemptFollows(): iterable
+    {
+        foreach (self::uploadsThroughAPartial() as $call => [$method, $onConflict]) {
+            yield $call . ', the server stays gone' => [$method, $onConflict, 'gone', ConnectionException::class];
+            yield $call . ' without a retry' => [$method, $onConflict, 'no retry', TransferException::class];
+            yield $call . ', a drop at every attempt' => [$method, $onConflict, 'every', TransferException::class];
+        }
+        yield 'uploadStream() from a pipe' => ['uploadStream', null, 'pipe', TransferException::class];
+    }
+
+    /** @param class-string<SshException> $exception */
+    #[DataProvider('uploadsNoAttemptFollows')]
+    public function testAPartialNoAttemptCanDeleteIsLogged(
+        string $method,
+        ?ConflictPolicy $onConflict,
+        string $case,
+        string $exception,
+    ): void {
+        $this->plantPayload();
+        $client = $this->client($case === 'no retry' ? new NoRetryPolicy() : null)->setChunkSize(4);
+        $progress = $this->dropInTheCopy($case === 'every' ? 99 : 1, serverIsGone: $case === 'gone');
+
+        try {
+            $this->send($client, $method, $onConflict, $progress, fromPipe: $case === 'pipe');
+            self::fail('expected ' . $exception);
+        } catch (SshException $e) {
+            self::assertInstanceOf($exception, $e);
+        }
+        $this->assertOnePartialLeftAndLogged('the session dropped before it was deleted');
+    }
+
+    public function testAFileThatAppearedDuringASkipUploadIsKeptAndThePartialLogged(): void
+    {
+        $this->plantPayload();
+        $this->dropAtCall('sftpUnlink');
+        $appears = fn() => $this->fixture->writeRemote('/dst/a.txt', 'SERVER');
+
+        $result = $this->client()->uploadDirectory(
+            $this->source(),
+            '/dst',
+            progress: $this->onFirst('progress', $appears),
+            onConflict: ConflictPolicy::Skip,
+        );
+
+        self::assertSame([$this->source() . '/a.txt'], $result->skipped);
+        self::assertSame('SERVER', $this->fixture->readRemote('/dst/a.txt'));
+        $this->assertOnePartialLeftAndLogged('the session dropped before it was deleted');
+    }
+
+    public function testAResumePartialThatFailedItsChecksumAndCouldNotBeDeletedIsLogged(): void
+    {
+        $this->plantPayload();
+        $this->dropAtCall('sftpUnlink');
+        $hasher = $this->createStub(RemoteHasherInterface::class);
+        $hasher->method('algorithm')->willReturn('sha256');
+        $hasher->method('hash')->willReturn(str_repeat('0', 64));
+        $client = $this->client()->setRemoteHasher($hasher);
+
+        try {
+            $client->resumeUpload($this->source() . '/a.txt', '/dst/a.txt');
+            self::fail('expected a checksum mismatch');
+        } catch (TransferException $e) {
+            self::assertStringStartsWith('Checksum mismatch', $e->getMessage());
+        }
+        self::assertSame(['/dst/.a.txt.resume'], $this->hidden());
+        $this->assertOnePartialLeftAndLogged('the session dropped before it was deleted');
+    }
+
+    /** The hasher's download() finds no server: the client is left without a session. */
+    public function testAHasherThatLosesTheSessionKeepsItsOwnExceptionAndThePartialIsLogged(): void
+    {
+        $this->plantPayload();
+        $hasher = $this->createStub(RemoteHasherInterface::class);
+        $hasher->method('algorithm')->willReturn('sha256');
+        $hasher->method('hash')->willReturnCallback(function (SftpClient $client): never {
+            $this->dropSession();
+            $this->serverIsGone = true;
+
+            try {
+                $client->download('/src/a.txt', $this->fixture->rootDir . '/got.txt');
+            } catch (ConnectionException) {
+                throw new \LogicException('the hasher gave up');
+            }
+            self::fail('the download should not have worked');
+        });
+        $client = $this->client()->setRemoteHasher($hasher);
+
+        try {
+            $this->send($client, 'upload');
+            self::fail('expected the hasher\'s exception');
+        } catch (\LogicException $e) {
+            self::assertSame('the hasher gave up', $e->getMessage());
+        }
+        $left = $this->hidden();
+        self::assertCount(1, $left);
+        self::assertSame($left, array_column($this->cleanupWarnings(), 0));
+    }
+
+    public function testALaterCallNeitherDeletesNorLogsAPartialAnEarlierOneLeft(): void
+    {
+        $this->plantPayload();
+        $client = $this->client()->setChunkSize(4);
+
+        try {
+            $this->send($client, 'upload', progress: $this->dropInTheCopy(serverIsGone: true));
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+        }
+        $left = $this->hidden();
+        $warnings = $this->cleanupWarnings();
+        self::assertCount(1, $warnings);
+        $this->serverIsGone = false;
+
+        $this->send($client->connect('example.com'), 'upload');
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame($left, $this->hidden());
+        self::assertSame($warnings, $this->cleanupWarnings());
+    }
+
+    public function testADeleteThatThrowsIsLoggedWithItsMessage(): void
+    {
+        $this->plantPayload();
+        mkdir($this->fixture->rootDir . '/dst/a.txt');
+        $this->deleteThrows = new \RuntimeException('the adapter broke');
+
+        try {
+            $this->send($this->client(), 'upload');
+            self::fail('expected TransferException');
+        } catch (TransferException $e) {
+            self::assertStringContainsString('not a regular file', $e->getMessage());
+        }
+        $this->assertOnePartialLeftAndLogged('the adapter broke');
+    }
+
     // ─── the fake server ──────────────────────────────────────────────
 
     private function client(?RetryPolicyInterface $policy = null): SftpClient
     {
         $client = new SftpClient(false, $this->ssh2, $policy ?? $this->countingPolicy());
         $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+        $client->setLogger($this->logger);
 
         return $client->connect('example.com');
     }
@@ -1217,6 +1527,144 @@ final class DeadSessionTest extends TestCase
                 $this->dropSession();
             }
         };
+    }
+
+    /** Ends the session right before the `$nth` `$call`, whatever its path: a partial's name is random. */
+    private function dropAtCall(string $call, int $nth = 1): void
+    {
+        $seen = 0;
+        FakeSftpStreamWrapper::$beforeCall = function (string $made) use ($call, $nth, &$seen): void {
+            if ($made === $call && ++$seen === $nth) {
+                $this->dropSession();
+            }
+        };
+    }
+
+    /**
+     * Ends the session after the first chunk of each of the first `$cuts`
+     * attempts, and records what is hidden in /dst at each `started` event.
+     *
+     * @return ProgressListenerInterface&object{hiddenAtStarted: list<list<string>>}
+     */
+    private function dropInTheCopy(int $cuts = 1, bool $serverIsGone = false): ProgressListenerInterface
+    {
+        $drop = function () use ($serverIsGone): void {
+            $this->dropSession();
+            $this->serverIsGone = $serverIsGone;
+        };
+
+        return new class ($cuts, $drop, $this->hidden(...)) implements ProgressListenerInterface {
+            /** @var list<list<string>> */
+            public array $hiddenAtStarted = [];
+
+            private bool $firstChunk = false;
+
+            public function __construct(
+                private int $cuts,
+                private readonly \Closure $drop,
+                private readonly \Closure $hidden,
+            ) {}
+
+            public function started(string $operation, ?int $totalBytes): void
+            {
+                $this->hiddenAtStarted[] = ($this->hidden)();
+                $this->firstChunk = true;
+            }
+
+            public function progress(int $bytesDone): void
+            {
+                if ($this->firstChunk && $this->cuts > 0) {
+                    --$this->cuts;
+                    ($this->drop)();
+                }
+                $this->firstChunk = false;
+            }
+
+            public function completed(int $bytesDone): void {}
+
+            public function failed(\Throwable $e): void {}
+        };
+    }
+
+    /** `payload` in /src/a.txt, and an empty /dst to send it to. */
+    private function plantPayload(): void
+    {
+        $this->fixture->writeRemote('/src/a.txt', 'payload');
+        mkdir($this->fixture->rootDir . '/dst');
+    }
+
+    /** Sends /src/a.txt to `$target`; `uploadDirectory()` sends /src to /dst. */
+    private function send(
+        SftpClient $client,
+        string $method,
+        ?ConflictPolicy $onConflict = null,
+        ?ProgressListenerInterface $progress = null,
+        string $target = '/dst/a.txt',
+        bool $fromPipe = false,
+    ): void {
+        $source = $this->source() . '/a.txt';
+        if ($method === 'uploadDirectory') {
+            $client->uploadDirectory(
+                $this->source(),
+                '/dst',
+                progress: $progress,
+                onConflict: $onConflict ?? ConflictPolicy::Overwrite,
+            );
+
+            return;
+        }
+        if ($method === 'upload') {
+            $client->upload($source, $target, $progress);
+
+            return;
+        }
+        $stream = $fromPipe ? popen('printf payload', 'r') : fopen($source, 'rb');
+        self::assertNotFalse($stream);
+
+        try {
+            $client->uploadStream($stream, $target, progress: $progress);
+        } finally {
+            $fromPipe ? pclose($stream) : fclose($stream);
+        }
+    }
+
+    /**
+     * @return list<string> the hidden entries of /dst, as remote paths
+     */
+    private function hidden(): array
+    {
+        $names = scandir($this->fixture->rootDir . '/dst');
+        self::assertNotFalse($names);
+        $hidden = [];
+        foreach ($names as $name) {
+            if ($name !== '.' && $name !== '..' && str_starts_with($name, '.')) {
+                $hidden[] = '/dst/' . $name;
+            }
+        }
+
+        return $hidden;
+    }
+
+    /**
+     * @return list<array{mixed, mixed}> the partial and the reason of each cleanup warning
+     */
+    private function cleanupWarnings(): array
+    {
+        $warnings = [];
+        foreach ($this->logger->at('warning') as $record) {
+            if ($record['message'] === 'SFTP partial cleanup failed') {
+                $warnings[] = [$record['context']['partial'], $record['context']['reason']];
+            }
+        }
+
+        return $warnings;
+    }
+
+    private function assertOnePartialLeftAndLogged(string $reason): void
+    {
+        $left = $this->hidden();
+        self::assertCount(1, $left);
+        self::assertSame([[$left[0], $reason]], $this->cleanupWarnings());
     }
 
     /** Sends `payload` to /x.txt, which holds `old` when `$exists`. */

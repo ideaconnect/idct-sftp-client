@@ -180,6 +180,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** Server-side checksum verifier; `null` disables checksum verification. */
     private ?RemoteHasherInterface $remoteHasher = null;
 
+    /** @var list<string> partials the running upload could not delete: its session was dead */
+    private array $partialsLeft = [];
+
     /** Retry policy wrapping connect / upload / download / scp; defaulted in the constructor. */
     private RetryPolicyInterface $retryPolicy;
 
@@ -820,7 +823,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ?string $remoteFileName = null,
         ?ProgressListenerInterface $progress = null,
     ): self {
-        $this->retry('upload', fn(): bool => $this->doUpload($localFilePath, $remoteFileName, $progress));
+        $this->retryUpload('upload', fn(): bool => $this->doUpload($localFilePath, $remoteFileName, $progress));
 
         return $this;
     }
@@ -829,8 +832,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * The actual upload body, which {@see upload()} and
      * {@see uploadDirectory()} run in the retry loop.
      * Honors {@see $atomicUploads} (writes to `.partial-{uuid}`, then
-     * renames onto `$finalPath`); on failure best-effort unlinks the partial
-     * and rethrows so {@see retry()} can decide whether to retry.
+     * renames onto `$finalPath`); on failure deletes the partial (see
+     * {@see cleanupPartial()}) and rethrows so {@see retry()} can decide
+     * whether to retry.
      *
      * @param bool $mayReplace whether an entry that the rename finds at
      *        `$finalPath` may be replaced
@@ -857,8 +861,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         // Atomic write: stream the bytes into a hidden `.partial-{uuid}`
         // sibling, then ssh2_sftp_rename the partial onto the final path.
-        // On any failure between fopen and rename, best-effort sftpUnlink
-        // the partial so the directory doesn't accumulate half-written files.
+        // On any failure between fopen and rename, the partial is deleted so
+        // the directory doesn't accumulate half-written files. A dead session
+        // cannot delete it: retryUpload() does that on the next attempt.
         $useAtomic = $this->atomicUploads;
         $writePath = $useAtomic
             ? StreamCopier::partialPath($finalPath, 'partial-' . bin2hex(random_bytes(4)))
@@ -977,7 +982,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         }
         $start = ftell($stream);
         $copyBegan = false;
-        $this->retry(
+        $this->retryUpload(
             'uploadStream',
             function () use ($stream, $remoteFilePath, $expectedSize, $progress, &$copyBegan): true {
                 return $this->doUploadStream($stream, $remoteFilePath, $expectedSize, $progress, $copyBegan);
@@ -1210,7 +1215,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ?int $offset = null,
         ?ProgressListenerInterface $progress = null,
     ): self {
-        $this->retry(
+        $this->retryUpload(
             'resumeUpload',
             fn(): true => $this->doResumeUpload($localFilePath, $remoteFileName, $offset, $progress),
         );
@@ -1575,24 +1580,79 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     }
 
     /**
-     * Best-effort cleanup of a partial file left behind by a failed upload.
-     * Errors are swallowed (logged at warning) — the partial may already have
-     * been unlinked, the peer may be gone, or the server may forbid unlink;
-     * propagating would mask the original upload failure that triggered this.
+     * Best-effort delete of a partial file left behind by a failed upload.
+     * It never throws: that would mask the upload failure that led here. A
+     * partial that is still on a live server is logged at warning. One whose
+     * session is dead goes to {@see $partialsLeft}, for
+     * {@see retryUpload()} to delete or log.
      * The handle is asked for here: a remote hasher may have reconnected
      * since the upload began.
      */
     private function cleanupPartial(string $partialPath): void
     {
         try {
-            $this->ssh2->sftpUnlink($this->requireSftp(), $partialPath);
+            // ext-ssh2 answers false to a refused delete, to a file that is
+            // not there (its open was refused) and on a dead session.
+            if ($this->ssh2->sftpUnlink($this->requireSftp(), $partialPath)
+                || $this->statRemote($partialPath) === false) {
+                return;
+            }
+            $reason = 'the server refused to delete it';
+        } catch (ConnectionException) {
+            $this->partialsLeft[] = $partialPath;
+
+            return;
         } catch (\Throwable $e) {
-            $this->log('warning', 'SFTP partial cleanup failed', [
-                'partial' => $partialPath,
-                'exception' => $e::class,
-                'reason' => $e->getMessage(),
-            ]);
+            $reason = $e->getMessage();
         }
+        $this->logPartialLeft($partialPath, $reason);
+    }
+
+    private function logPartialLeft(string $partialPath, string $reason): void
+    {
+        $this->log('warning', 'SFTP partial cleanup failed', ['partial' => $partialPath, 'reason' => $reason]);
+    }
+
+    /**
+     * {@see retry()} for an upload that writes a partial. A partial whose
+     * session died is deleted on the next attempt, before that attempt sends
+     * anything: on a full quota it takes the space the attempt needs. When no
+     * attempt follows, it stays on the server and is logged.
+     *
+     * @template T
+     * @param \Closure(): T $operation
+     * @param (\Closure(): bool)|null $mayRetry see {@see retry()}
+     * @return T
+     */
+    private function retryUpload(string $opName, \Closure $operation, ?\Closure $mayRetry = null): mixed
+    {
+        try {
+            return $this->retry($opName, function () use ($operation): mixed {
+                foreach ($this->takePartialsLeft() as $partialPath) {
+                    $this->cleanupPartial($partialPath);
+                }
+
+                return $operation();
+            }, $mayRetry);
+        } finally {
+            foreach ($this->takePartialsLeft() as $partialPath) {
+                $this->logPartialLeft($partialPath, 'the session dropped before it was deleted');
+            }
+        }
+    }
+
+    /**
+     * Empties {@see $partialsLeft}: a delete that finds the session dead
+     * again puts its partial back.
+     *
+     * @return list<string> what it held
+     */
+    private function takePartialsLeft(): array
+    {
+        $partials = $this->partialsLeft;
+        $this->partialsLeft = [];
+
+        return $partials;
     }
 
     /**
@@ -2201,7 +2261,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 // A file that appears during the upload is the same conflict.
                 // The check above stays outside the retry: a second attempt
                 // may find what the first one wrote.
-                if ($exists || ! $this->retry(
+                if ($exists || ! $this->retryUpload(
                     'upload',
                     fn(): bool => $this->doUpload($localPath, $remotePath, $progress, $mayReplace),
                 )) {
