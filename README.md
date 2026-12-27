@@ -615,8 +615,8 @@ The retry helper:
    around that.
 2. **Retries** every other `ConnectionException` (transport-level),
    except on a client that has no session: one that never connected, was
-   closed, or lost its session for good (rule 4). Waiting cannot help
-   there, so the call fails at once. Call `connect()` first.
+   closed, or lost its session in an earlier call (rule 4). Waiting
+   cannot help there, so the call fails at once. Call `connect()` first.
 3. Retries `TransferException` only on a curated message-fragment
    allowlist (`Failed to copy`, `Unable to open remote`,
    `Could not SCP-download`, `Could not SCP-upload`) — anything else
@@ -626,8 +626,9 @@ The retry helper:
    the policy's delay, and a reconnect that fails is a failed attempt
    like any other: a server that is away for a moment has all the
    delays of the policy to come back. A rejected login or a refused host
-   key at a reconnect ends the call at once. When the policy gives up,
-   the client has no session until you call `connect()` again.
+   key at a reconnect ends the call at once. A call that ends on a
+   failed reconnect leaves the client without a session until you call
+   `connect()` again.
 5. Seeks the caller's stream of `uploadStream()` / `downloadStream()`
    back to where it was when the call began before each retry, and
    does not retry a stream that cannot seek back once the failed

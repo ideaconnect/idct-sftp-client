@@ -2825,8 +2825,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * - If the exception is classified as never-retry (auth, config, path
      *   validation, refused host key), propagate immediately.
      * - If there is no session and none is due, propagate as well: the
-     *   client never connected, was closed, or an earlier call used the
-     *   policy up on the reconnect. Waiting cannot help. This looks at the
+     *   client never connected, was closed, or an earlier call ended on a
+     *   failed reconnect. Waiting cannot help. This looks at the
      *   session now and not at the start of the loop, because a remote
      *   hasher or a progress listener can use the client, and lose its
      *   session, inside $operation.
@@ -2838,7 +2838,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * - If ping() reports the session dead, drop it: a new one is due.
      * - Sleep, then make the next attempt.
      *
-     * When the policy gives up on a reconnect, the client is left without a
+     * A call that ends on a failed reconnect leaves the client without a
      * session until `connect()` is called.
      *
      * @template T

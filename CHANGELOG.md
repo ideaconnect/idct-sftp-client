@@ -487,9 +487,9 @@
     `timeoutSeconds` that is PHP's `default_socket_timeout` (60 seconds).
   - `upload()`, `download()` and the other single transfers throw
     `ConnectionException` at once on a client without a session: one that
-    never connected, was closed, or was left without one when the policy
-    gave up. They used to wait through the whole policy first. Call
-    `connect()` again there.
+    never connected, was closed, or lost its session in an earlier call
+    that ended on a failed reconnect. They used to wait through the whole
+    policy first. Call `connect()` again there.
   - Unchanged: a rejected login or a refused host key at a reconnect ends
     the call at once, and `NoRetryPolicy` makes no reconnect.
 
