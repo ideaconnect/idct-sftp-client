@@ -33,7 +33,9 @@ use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
 use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
 use IDCT\Networking\Ssh\KnownHosts\UnknownHostPolicy;
 use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
+use IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
+use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\Security\SecurityProfile;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
@@ -78,6 +80,9 @@ final class SftpContext implements Context
 
     /** Toxiproxy proxy name → admin URL bookkeeping. */
     private ?string $toxiproxyName = null;
+
+    /** @var list<int> retries the client asked the policy of {@see theProxyComesBackAtRetry()} for */
+    private array $retriesAsked = [];
 
     /** Set by the walk-step; consumed by the post-order assertion. */
     /** @var list<RemoteEntry>|null */
@@ -135,6 +140,7 @@ final class SftpContext implements Context
         $this->lastUploadResult = null;
         $this->lastDownloadResult = null;
         $this->knownHostsPath = null;
+        $this->retriesAsked = [];
         // Tear down any toxiproxy proxy left over from a previous scenario.
         if ($this->toxiproxyName !== null) {
             $this->toxiproxyDelete($this->toxiproxyName);
@@ -433,6 +439,44 @@ final class SftpContext implements Context
             'enabled' => $state === 'enabled',
         ], \JSON_THROW_ON_ERROR);
         $this->toxiproxyApi('POST', '/proxies/' . $name, $payload);
+    }
+
+    /**
+     * Gives the client the default retry policy with one addition: the
+     * proxy is enabled when the client asks for that retry. The server is
+     * then away for the delays before it, and no background process is
+     * needed to bring it back in the middle of a call.
+     */
+    #[Given('/^the "([^"]+)" proxy comes back at retry (\d+)$/')]
+    public function theProxyComesBackAtRetry(string $name, int $retry): void
+    {
+        $asked = function (int $attempt) use ($name, $retry): void {
+            $this->retriesAsked[] = $attempt;
+            if ($attempt === $retry) {
+                $this->toggleProxyEnabled($name, 'enabled');
+            }
+        };
+        $this->requireClient()->setRetryPolicy(new class ($asked) implements RetryPolicyInterface {
+            private readonly ExponentialBackoffRetryPolicy $default;
+
+            public function __construct(private readonly \Closure $asked)
+            {
+                $this->default = new ExponentialBackoffRetryPolicy();
+            }
+
+            public function nextDelayMs(int $attempt, SshException $lastError): int
+            {
+                ($this->asked)($attempt);
+
+                return $this->default->nextDelayMs($attempt, $lastError);
+            }
+        });
+    }
+
+    #[Then('/^the client retried at least (\d+) times$/')]
+    public function theClientRetriedAtLeast(int $times): void
+    {
+        Assert::assertGreaterThanOrEqual($times, \count($this->retriesAsked));
     }
 
     private function toxiproxyDelete(string $name): void
