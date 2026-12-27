@@ -263,14 +263,19 @@ interface SftpClientInterface
 
     /**
      * Install an opt-in server-side checksum verifier. When set, every
-     * successful {@see upload()}, {@see resumeUpload()},
-     * {@see download()}, and {@see resumeDownload()} (a file that is
-     * already complete included) computes both ends' digests and throws
-     * {@see TransferException} on mismatch. Pass `null` to disable
-     * (the default). Stream-based transfers
-     * ({@see uploadStream()} / {@see downloadStream()}) are NOT
+     * {@see upload()}, {@see resumeUpload()}, {@see download()}, and
+     * {@see resumeDownload()} (a file that is already complete included)
+     * computes both ends' digests and throws {@see TransferException}
+     * on mismatch. Pass `null` to disable (the default). Stream-based
+     * transfers ({@see uploadStream()} / {@see downloadStream()}) are NOT
      * verified — the source / sink is consumed by the time the hash
      * would run.
+     *
+     * Uploads are compared before the file is moved onto the destination,
+     * so one that fails is never there. The hasher is given the path of
+     * the partial, a hidden file in the destination's directory. With
+     * atomic uploads off, {@see upload()} writes the destination itself:
+     * the hasher is given that path, and a wrong file stays there.
      */
     public function setRemoteHasher(?RemoteHasherInterface $hasher): self;
 
@@ -383,7 +388,9 @@ interface SftpClientInterface
      *
      * Failures preserve the partial so the next call can pick up where this
      * one left off (contrast with {@see upload()} atomic mode, which unlinks
-     * the partial on failure).
+     * the partial on failure). A checksum mismatch is the exception (see
+     * {@see setRemoteHasher()}): the partial is deleted, and the next call
+     * sends the whole file.
      *
      * @throws TransferException stream copy / open / rename failed
      * @throws ConfigurationException negative offset, offset beyond the local file or beyond the
