@@ -592,6 +592,13 @@
   `--path-coverage`, as CI's unit legs do. The gates in
   `infection.json5` go from 90 / 91 to 93 / 94 (#75).
 
+* Unit suite: a finished test's `SftpFixture` no longer unregisters the
+  running test's `ssh2.sftp` wrapper. A fixture held in a reference
+  cycle is destroyed whenever PHP collects it, possibly in a later test,
+  and its destructor removed the wrapper that test had registered, so a
+  stream opened after that failed. Now only the active fixture
+  unregisters it; a late one still deletes its own directory (#88).
+
 ### Documentation
 
 * `CONTRIBUTING.md`'s changelog rule names a heading for each kind of
