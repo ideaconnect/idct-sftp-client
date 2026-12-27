@@ -482,12 +482,15 @@
   - A partial that stays on the server is logged now, as
     `SFTP partial cleanup failed` at `warning`: when no attempt follows
     the drop, and when the server refuses the delete. A refused delete
-    was silent too.
+    was silent too. When no attempt follows, the warning can name a file
+    that is not there: the client cannot ask a dead session whether the
+    partial was created, or moved into place already.
   - A delete that answers `false` costs a stat of the partial, and a
     `REALPATH .` when that stat says nothing: a file that is not there
     gets the same `false` as a refused delete. A server that refuses
-    `REALPATH` looks like a dropped session to this check: there a failed
-    upload logs the warning also for a partial that was never created.
+    `REALPATH` looks like a dropped session to this check: there every
+    attempt whose open failed gets the warning, also when the call
+    succeeds in the end.
   - Files that earlier versions left are not deleted. Look for hidden
     names with `.partial-` and eight hex digits.
   - Unchanged: uploads with atomic uploads off, and the `.resume` partial

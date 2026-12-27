@@ -327,8 +327,10 @@ client deletes it on the new session, before the next attempt sends
 anything. The partial stays on the server when no attempt follows the
 drop, or when the server refuses the delete, and a `warning`
 (`SFTP partial cleanup failed`, with the path under `partial`) then
-names it. A PHP process that is killed leaves its partial without a
-record. No later call deletes a partial that was left.
+names it. The file may not be there: the client cannot ask a dead
+session whether the partial was created, or moved into place already.
+A PHP process that is killed leaves its partial without a record. No
+later call deletes a partial that was left.
 
 Replacing an existing file takes more than that rename on most servers.
 A stock OpenSSH server (like any server that speaks SFTP version 3)
