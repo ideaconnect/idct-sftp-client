@@ -189,7 +189,9 @@ safely."
   algorithm/encoding you control) or point `knownHostsFile` at a file
   whose contents you trust. Without one of the two, the connection
   trusts whatever the network/DNS path delivers — which is fine for
-  CI fixtures and unsafe for production.
+  CI fixtures and unsafe for production. Catch
+  `HostKeyVerificationException` before `ConnectionException` and alert
+  on it: the server showed a host key you do not trust.
 - **Set `timeoutSeconds`.** Default libssh2 timeouts are minutes; in a
   worker pool that's a denial-of-service vector. 10 – 30 s is
   reasonable for most workloads.

@@ -71,8 +71,8 @@ major.
 
 The exception class names, their inheritance lineage (`SshException` as
 the single root, `InvalidPathException extends ConfigurationException`,
-etc.), and the FQNs are all covered. Renaming or moving an exception
-is a major bump.
+`HostKeyVerificationException extends ConnectionException`, etc.), and the
+FQNs are all covered. Renaming or moving an exception is a major bump.
 
 What is **not** covered: the exact `getMessage()` text. We may tweak
 wording in any release. Catch by class; don't substring-match the

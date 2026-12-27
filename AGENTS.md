@@ -232,7 +232,7 @@ src/
 ├── Security/        SecurityProfile
 ├── Ssh2/            Ssh2Functions, Ssh2FunctionsInterface
 ├── Transfer/        StreamCopier, TcpProbe (and future collaborators)
-├── Exception/       single-root hierarchy (SshException + 6 leaves)
+├── Exception/       single-root hierarchy (SshException + 7 leaves)
 ├── SftpClient.php   (public façade + lifecycle + retry loop)
 └── SftpClientInterface.php
 ```
@@ -247,7 +247,7 @@ src/
 | [`src/Path/`](src/Path/) | Path safety: `PathValidator` (also reused by consumers to validate untrusted input upstream). |
 | [`src/Progress/`](src/Progress/) | `ProgressListenerInterface`: progress callbacks for SFTP transfers, passed as the optional `$progress` argument (P6). SCP transfers take none. |
 | [`src/Ssh2/`](src/Ssh2/) | ext-ssh2 boundary: `Ssh2FunctionsInterface` is the test seam; `Ssh2Functions` is the only file in the codebase that touches ext-ssh2 directly. |
-| [`src/Exception/`](src/Exception/) | Single concrete hierarchy. Every library exception extends [`SshException`](src/Exception/SshException.php), so `catch (SshException $e)` catches anything this library throws. No marker interfaces — narrow with the concrete leaves (`AuthenticationException`, `ConfigurationException`, `ConnectionException`, `RemoteFilesystemException`, `TransferException`, `InvalidPathException`) when you need to react differently to different failures. Kept flat (not distributed under each domain) so the single-root hierarchy is visible at a glance. |
+| [`src/Exception/`](src/Exception/) | Single concrete hierarchy. Every library exception extends [`SshException`](src/Exception/SshException.php), so `catch (SshException $e)` catches anything this library throws. No marker interfaces — narrow with the concrete leaves (`AuthenticationException`, `ConfigurationException`, `ConnectionException`, `HostKeyVerificationException`, `RemoteFilesystemException`, `TransferException`, `InvalidPathException`) when you need to react differently to different failures. Kept flat (not distributed under each domain) so the single-root hierarchy is visible at a glance. |
 | [`tests/unit/SftpClientTest.php`](tests/unit/SftpClientTest.php) | Main test class (mocks adapter, uses `FakeSftpStreamWrapper`). |
 | [`tests/functional/`](tests/functional/) | Behat suite + docker fixture. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Per-version history (what 1.0 changed, what each phase P1–P11 shipped in 1.0.0, deltas vs. the original plan). |
