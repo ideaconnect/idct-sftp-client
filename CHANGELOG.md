@@ -429,8 +429,8 @@
   wrong `expectedFingerprint`, a key that does not match the `known_hosts`
   file and an unknown host under `UnknownHostPolicy::Reject` were retried
   like a network error. With the default policy that made 6 handshakes
-  and took about 6 to 8 seconds, and the exception was the same class as
-  for a server that is down.
+  with about 6 seconds of waiting between them, and the exception was the
+  same class as for a server that is down.
   - Who sees a change: callers of `connect()` with a pin or a
     `known_hosts` file, and a policy that retries (the default one does).
     A refused key now fails after one handshake, with one log record
@@ -442,10 +442,10 @@
     under one name and you pin one of them: a retry could reach the right
     one, and now the first wrong key ends the call. Use a `known_hosts`
     file with all their keys instead of the pin.
-  - A session that drops and comes back with another key: one handshake,
-    as before, and now the new class. In a `bestEffort`
-    `downloadDirectory()` only the first failure has it. The entries after
-    it have no session and fail with `ConnectionException`.
+  - When a session drops and the reconnect meets another key, that is one
+    handshake, as before, and the exception is now the new class. In a
+    `bestEffort` `downloadDirectory()` only the first failure has it. The
+    entries after it have no session and fail with `ConnectionException`.
   - A host key that cannot be read is still a plain `ConnectionException`
     and still retried.
 
