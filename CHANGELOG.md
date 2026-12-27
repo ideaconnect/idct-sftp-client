@@ -258,8 +258,8 @@
     away), both throw `ConnectionException`. `downloadDirectory()` with
     `bestEffort` returns instead and has the entries it could not reach
     in `failures`; only a failed listing of `$remoteDir` itself still
-    throws. After a failed reconnect the remaining entries fail at once
-    and do not wait for the policy again.
+    throws. Once the policy has given up on the reconnect, the remaining
+    entries fail at once and do not wait for the policy again.
   - `getFileList()` throws `ConnectionException` on a session that
     dropped before or during the call. It used to return a partial list,
     or to say that the directory does not exist. It is not retried.
@@ -355,8 +355,9 @@
   - With `bestEffort` the call returns and has the entries in `failures`.
     One case is new: when the policy gives up while `$remoteDir` itself is
     checked or created, the call throws `ConnectionException`. 1.0.2
-    returned there, with every entry in `failures`. After a failed reconnect
-    the remaining entries fail at once and do not wait for the policy again.
+    returned there, with every entry in `failures`. Once the policy has
+    given up on the reconnect, the remaining entries fail at once and do
+    not wait for the policy again.
   - Where the policy gives up, the exception class changed. 1.0.2 threw
     `RemoteFilesystemException` when a directory came next after the drop.
     With `NoRetryPolicy` it threw `TransferException` when a file came next,
@@ -469,6 +470,29 @@
   - A host key that cannot be read is still a plain `ConnectionException`
     and still retried.
 
+* A call whose SSH session drops waits for the server as long as the
+  retry policy allows (#84). The client made one reconnect, before the
+  policy's delay, and ended the call when that one failed. A server that
+  was away for 0.3 seconds therefore ended an `upload()`, although the
+  default policy allows 5 retries. The client now reconnects after the
+  delay, and a reconnect that fails is a failed attempt like any other.
+  - Who sees a change: callers with a policy that retries (the default
+    one does) whose session drops while the server cannot be reached for
+    a moment. The call now finishes where it used to throw. So does
+    `connect()` on a client whose session is dead.
+  - When the server does not come back, the call fails after the whole
+    policy and no longer at the first reconnect. With the defaults that
+    is about 6 seconds. A host that does not answer at all adds up to
+    `timeoutSeconds` for each of the 5 reconnects. Without
+    `timeoutSeconds` that is PHP's `default_socket_timeout` (60 seconds).
+  - `upload()`, `download()` and the other single transfers throw
+    `ConnectionException` at once on a client without a session: one that
+    never connected, was closed, or was left without one when the policy
+    gave up. They used to wait through the whole policy first. Call
+    `connect()` again there.
+  - Unchanged: a rejected login or a refused host key at a reconnect ends
+    the call at once, and `NoRetryPolicy` makes no reconnect.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`
@@ -502,6 +526,10 @@
 
 * Functional suite: `fault-injection.feature` downloads a directory on a
   session that toxiproxy reset before the call (#56).
+
+* Functional suite: `fault-injection.feature` uploads a file while the
+  proxy refuses the first two reconnects. A step enables the proxy again
+  at the client's third retry (#84).
 
 * Functional CI legs pull the fixture images before starting them, one
   image at a time with up to four attempts 10, 30 and 60 s apart
