@@ -424,6 +424,26 @@
     that leads to them: 6 directories that hold one file each and link to
     the other 5 give 1956 files, where 1.0.2 sent 6.
 
+* With a remote hasher installed, `upload()` and `resumeUpload()` compare
+  the file before they move it onto the destination (#83). The comparison
+  ran afterwards, so a file that failed it was at the destination already,
+  and where an atomic upload had replaced a file there (#34 above), the
+  good one was deleted by then.
+  - Who sees a change: callers with `setRemoteHasher()`.
+  - After a mismatch the destination is as it was before the call. 1.0.2
+    left the wrong file at a new path.
+  - The same when the hasher itself fails, for example without `sha256sum`
+    on the server. The file used to be in place when the call threw.
+    `resumeUpload()` keeps its `.resume` partial then, and the next call
+    only asks the hasher again.
+  - After a mismatch `resumeUpload()` has no partial, as before: a call
+    without an offset sends the whole file.
+  - A failed hash that is retried no longer meets our own file. 1.0.2 was
+    refused at the rename there.
+  - A custom `RemoteHasherInterface` that looks a digest up by file name
+    now sees the partial's name and has to be changed.
+  - Unchanged: downloads, and `upload()` with atomic uploads off.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`
