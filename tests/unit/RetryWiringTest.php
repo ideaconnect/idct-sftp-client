@@ -260,15 +260,19 @@ final class RetryWiringTest extends TestCase
         $this->ssh2->method('authPassword')->willReturn(true);
         $this->ssh2->method('sftp')->willReturn($this->sftpHandle);
 
-        // sftpStat is called twice:
-        //   1) the ping() right after the first upload failure → return false (dead session)
-        //   2) the ping() after the second upload failure → return ok (session is alive)
-        // The first false-return is what triggers the lazy reconnect.
-        $statCalls = 0;
-        $this->ssh2->method('sftpStat')->willReturnCallback(function () use (&$statCalls) {
-            $statCalls++;
+        // ping() is the stat of `/`, and is asked twice:
+        //   1) right after the first upload failure → return false (dead session)
+        //   2) after the second upload failure → return ok (session is alive)
+        // The first false-return is what triggers the lazy reconnect. Any
+        // other stat is of a partial, which was never created.
+        $pings = 0;
+        $this->ssh2->method('sftpStat')->willReturnCallback(function (object $h, string $path) use (&$pings) {
+            if ($path !== '/') {
+                return false;
+            }
+            $pings++;
 
-            return $statCalls === 1 ? false : ['size' => 0];
+            return $pings === 1 ? false : ['size' => 0];
         });
 
         // Make every upload attempt fail with a retryable TransferException

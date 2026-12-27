@@ -322,6 +322,14 @@ half-written ever appears at the destination filename. With a
 [remote hasher](#checksum-verification) the partial is compared before
 that move, so a file that fails the checksum never appears there either.
 
+A session that drops during an upload cannot delete its partial. The
+client deletes it on the new session, before the next attempt sends
+anything. The partial stays on the server when no attempt follows the
+drop, or when the server refuses the delete, and a `warning`
+(`SFTP partial cleanup failed`, with the path under `partial`) then
+names it. A PHP process that is killed leaves its partial without a
+record. No later call deletes a partial that was left.
+
 Replacing an existing file takes more than that rename on most servers.
 A stock OpenSSH server (like any server that speaks SFTP version 3)
 refuses to rename onto an existing file, and ext-ssh2 cannot send the
@@ -378,9 +386,13 @@ Behaviour:
   `fwrite` returns false; we use `'r+b'` + seek to dodge that quirk).
   On success the partial is renamed onto the final path. **On failure
   the partial is preserved** so the next call can pick up where this
-  one left off — opposite of atomic upload, which unlinks the partial.
+  one left off — opposite of atomic upload, which deletes its partial
+  where the server can still be reached.
   A [checksum](#checksum-verification) mismatch is the exception: the
-  partial is deleted, and the next call sends the whole file.
+  partial is deleted, and the next call without an offset sends the whole
+  file. With an offset above 0 that call is a `TransferException`, as
+  there is no partial to resume. A partial that cannot be deleted stays,
+  and a warning names it.
   With an offset above 0, detected or given, a partial that is shorter
   than the offset or longer than the local file is refused with
   `ConfigurationException` before anything is sent; `offset: 0` uploads

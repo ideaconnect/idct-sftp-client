@@ -392,10 +392,13 @@ interface SftpClientInterface
      * that refuses that request is not checked.
      *
      * Failures preserve the partial so the next call can pick up where this
-     * one left off (contrast with {@see upload()} atomic mode, which unlinks
-     * the partial on failure). A checksum mismatch is the exception (see
-     * {@see setRemoteHasher()}): the partial is deleted, and the next call
-     * sends the whole file.
+     * one left off (contrast with {@see upload()} atomic mode, which deletes
+     * its partial on failure, where the server can still be reached). A
+     * checksum mismatch is the exception (see {@see setRemoteHasher()}): the
+     * partial is deleted, and the next call without an offset sends the
+     * whole file. With an offset above 0 that call is a
+     * {@see TransferException}, as there is no partial to resume. A partial
+     * that cannot be deleted stays and is logged at warning.
      *
      * @throws TransferException stream copy / open / rename failed
      * @throws ConfigurationException negative offset, offset beyond the local file or beyond the
