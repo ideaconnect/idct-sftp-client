@@ -27,11 +27,14 @@ final class SftpFixture
 
     public function __destruct()
     {
-        if (in_array('ssh2.sftp', stream_get_wrappers(), true)) {
+        // A fixture held in a reference cycle is destroyed whenever PHP
+        // collects it, possibly in a later test: only the active one may
+        // unregister the wrapper.
+        if (FakeSftpStreamWrapper::$rootDir === $this->rootDir && in_array('ssh2.sftp', stream_get_wrappers(), true)) {
             stream_wrapper_unregister('ssh2.sftp');
         }
-        // The original ext-ssh2 wrapper (if loaded) will re-register itself
-        // lazily on next ssh2_sftp() call; nothing to restore here.
+        // ext-ssh2 registers its own wrapper once, when PHP loads it, so it
+        // stays unregistered after this. No unit test needs it.
 
         $this->removeDir($this->rootDir);
     }
