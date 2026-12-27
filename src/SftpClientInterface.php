@@ -233,8 +233,9 @@ interface SftpClientInterface
     /**
      * Tear down the SSH session and release the underlying SFTP handle.
      * Idempotent — safe to call on a never-connected or already-closed
-     * client. After close() the next transfer call will lazily reconnect
-     * using the stored credentials.
+     * client. After close() a transfer call throws
+     * {@see ConnectionException} at once, without a retry: call
+     * {@see connect()} again first.
      */
     public function close(): self;
 

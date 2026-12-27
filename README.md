@@ -625,14 +625,22 @@ The retry helper:
    `HostKeyVerificationException`: the caller did nothing wrong there, but
    the server showed a host key you do not trust, and a retry is no way
    around that.
-2. **Retries** every other `ConnectionException` (transport-level).
+2. **Retries** every other `ConnectionException` (transport-level),
+   except on a client that has no session: one that never connected, was
+   closed, or lost its session in an earlier call (rule 4). Waiting
+   cannot help there, so the call fails at once. Call `connect()` first.
 3. Retries `TransferException` only on a curated message-fragment
    allowlist (`Failed to copy`, `Unable to open remote`,
    `Could not SCP-download`, `Could not SCP-upload`) — anything else
    indicates real filesystem state and is propagated.
-4. On each retry, if the SSH session is detected dead via `ping()`, it
-   runs a one-shot `doConnect()` to revive it. The stored connect args
-   are reused so transparent re-establishment is automatic.
+4. Opens a new session, with the stored connect args, when a failed
+   attempt left the old one dead (`ping()` says so). It does that after
+   the policy's delay, and a reconnect that fails is a failed attempt
+   like any other: a server that is away for a moment has all the
+   delays of the policy to come back. A rejected login or a refused host
+   key at a reconnect ends the call at once. A call that ends on a
+   failed reconnect leaves the client without a session until you call
+   `connect()` again.
 5. Seeks the caller's stream of `uploadStream()` / `downloadStream()`
    back to where it was when the call began before each retry, and
    does not retry a stream that cannot seek back once the failed
@@ -660,11 +668,13 @@ final class MyPolicy implements RetryPolicyInterface
 
 > **Verified by Behat:**
 > [`fault-injection.feature`](tests/functional/features/fault-injection.feature)
-> (latency + bandwidth-cap toxics: retry holds up under real adversity),
+> (latency + bandwidth-cap toxics: retry holds up under real adversity;
+> an upload whose first two reconnects are refused arrives),
 > [`readme.feature → setRetryPolicy(NoRetryPolicy) at runtime takes effect`](tests/functional/features/readme.feature),
 > [`readme.feature → ping() returns true on a healthy session`](tests/functional/features/readme.feature),
 > [`readme.feature → ping() returns false after close()`](tests/functional/features/readme.feature).
 > **Unit tests:** [`RetryWiringTest`](tests/unit/RetryWiringTest.php),
+> [`DeadSessionTest`](tests/unit/DeadSessionTest.php) (a session that drops, a server that is away),
 > [`ExponentialBackoffRetryPolicyTest`](tests/unit/ExponentialBackoffRetryPolicyTest.php),
 > [`NoRetryPolicyTest`](tests/unit/NoRetryPolicyTest.php),
 > [`StreamRetryTest`](tests/unit/StreamRetryTest.php).

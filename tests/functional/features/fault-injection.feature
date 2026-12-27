@@ -41,6 +41,17 @@ Feature: Behaviour under controlled network faults
     When I upload "second.txt" to "/data/second.txt"
     Then the remote file "/data/second.txt" contains "after-the-blip"
 
+  Scenario: An upload waits for a server that is away for a moment
+    # The proxy refuses the first two reconnects. Each one is a failed
+    # attempt of the retry policy, so the client waits and asks again.
+    Given I have a local file "away.txt" containing "after-the-outage"
+    And the "sftp-fault" proxy comes back at retry 3
+    And the "sftp-fault" proxy is disabled
+    When I upload "away.txt" to "/data/away.txt"
+    Then no error is reported
+    And the client retried at least 3 times
+    And the remote file "/data/away.txt" contains "after-the-outage"
+
   Scenario: downloadDirectory reconnects when the session dropped before the call
     Given I have a local directory "blip-tree" with files:
       | path      | contents |

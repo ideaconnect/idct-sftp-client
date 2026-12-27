@@ -280,7 +280,7 @@ final class RetryWiringTest extends TestCase
         $this->ssh2->method('sftpStreamUri')->willReturn('ssh2.sftp://1/blocked');
         \IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper::$openFailures['ssh2.sftp://1/blocked'] = true;
 
-        // Establish the session so retry's "sshSession !== null" branch is reachable.
+        // Establish the session: a client without one is not retried at all.
         $client->connect('example.com');
 
         $local = $this->fixture->rootDir . '/x.txt';

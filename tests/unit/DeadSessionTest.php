@@ -15,6 +15,7 @@ use IDCT\Networking\Ssh\Directory\EntryType;
 use IDCT\Networking\Ssh\Directory\RemoteEntry;
 use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
 use IDCT\Networking\Ssh\Directory\UploadResult;
+use IDCT\Networking\Ssh\Exception\AuthenticationException;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
 use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
@@ -22,6 +23,7 @@ use IDCT\Networking\Ssh\Exception\SshException;
 use IDCT\Networking\Ssh\Exception\TransferException;
 use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
 use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
+use IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
@@ -59,6 +61,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(AuthMode::class)]
 #[UsesClass(Credentials::class)]
 #[UsesClass(RedownloadRemoteHasher::class)]
+#[UsesClass(ExponentialBackoffRetryPolicy::class)]
 #[UsesClass(NoRetryPolicy::class)]
 #[UsesClass(DirectoryFailure::class)]
 #[UsesClass(DownloadResult::class)]
@@ -66,6 +69,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(RemoteEntry::class)]
 #[UsesClass(SymlinkPolicy::class)]
 #[UsesClass(UploadResult::class)]
+#[UsesClass(AuthenticationException::class)]
 #[UsesClass(ConnectionException::class)]
 #[UsesClass(HostKeyVerificationException::class)]
 #[UsesClass(RemoteFilesystemException::class)]
@@ -93,7 +97,21 @@ final class DeadSessionTest extends TestCase
     /** SFTP sessions opened so far; also the id of the current handle. */
     private int $sessions = 0;
 
+    /** Connects the client asked for, the refused ones too. */
+    private int $connects = 0;
+
     private bool $serverIsGone = false;
+
+    /** How many of the next connects are refused before the server is back. */
+    private int $refusals = 0;
+
+    /** Connects are refused until then, on the clock of hrtime(). */
+    private int $backAt = 0;
+
+    /** How many of the next sessions get no SFTP subsystem. */
+    private int $subsystemFailures = 0;
+
+    private bool $serverRejectsLogins = false;
 
     private bool $serverDeniesRootStat = false;
 
@@ -113,11 +131,23 @@ final class DeadSessionTest extends TestCase
         // A server does not create the parents of a file it is asked to write.
         FakeSftpStreamWrapper::$createsParents = false;
         $this->ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
-        $this->ssh2->method('connect')->willReturnCallback(
-            fn(): object|false => $this->serverIsGone ? false : new \stdClass(),
-        );
-        $this->ssh2->method('authPassword')->willReturn(true);
-        $this->ssh2->method('sftp')->willReturnCallback(function (object $session): object {
+        $this->ssh2->method('connect')->willReturnCallback(function (): object|false {
+            ++$this->connects;
+            if ($this->refusals > 0) {
+                --$this->refusals;
+
+                return false;
+            }
+
+            return $this->serverIsGone || hrtime(true) < $this->backAt ? false : new \stdClass();
+        });
+        $this->ssh2->method('authPassword')->willReturnCallback(fn(): bool => ! $this->serverRejectsLogins);
+        $this->ssh2->method('sftp')->willReturnCallback(function (object $session): object|false {
+            if ($this->subsystemFailures > 0) {
+                --$this->subsystemFailures;
+
+                return false;
+            }
             $handle = new \stdClass();
             $handle->id = ++$this->sessions;
             $session->id = $handle->id;
@@ -183,6 +213,10 @@ final class DeadSessionTest extends TestCase
         $this->ssh2->method('scpRecv')->willReturnCallback(
             fn(object $session, string $from, string $to): bool => $this->answers($session, 'scpRecv', $from)
                 && copy($this->fixture->rootDir . $from, $to),
+        );
+        $this->ssh2->method('scpSend')->willReturnCallback(
+            fn(object $session, string $from, string $to): bool => $this->answers($session, 'scpSend', $to)
+                && copy($from, $this->fixture->rootDir . $to),
         );
     }
 
@@ -330,9 +364,9 @@ final class DeadSessionTest extends TestCase
         self::assertSame(1, $result->filesTransferred);
         self::assertSame([], $result->skipped);
         self::assertSame(['/tree/b.txt', '/tree/nested', '/tree/z.txt'], $this->failedPaths($result));
-        // One question per entry: only the first can reconnect, and the
-        // others must not sleep through the policy without a session.
-        self::assertSame([1, 1, 1], $policy->asked);
+        // The first entry uses the policy up. The others have no session
+        // and must not sleep through the policy again.
+        self::assertSame([1, 2, 3, 4, 5, 6], $policy->asked);
     }
 
     public function testDownloadDirectoryThrowsWhenTheServerStaysGone(): void
@@ -756,6 +790,364 @@ final class DeadSessionTest extends TestCase
         self::assertSame(['.', '..', 'source.txt', 'x.txt'], scandir($this->fixture->rootDir));
     }
 
+    // ─── a server that is away for a while (#84) ──────────────────────
+
+    /**
+     * Every call that runs in the retry loop, for {@see transferWhole()}.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function retriedCalls(): iterable
+    {
+        $calls = [
+            'upload()',
+            'uploadStream()',
+            'resumeUpload()',
+            'scpUpload()',
+            'download()',
+            'downloadStream()',
+            'resumeDownload()',
+            'scpDownload()',
+            'walk()',
+            'downloadDirectory()',
+            'uploadDirectory()',
+            'uploadDirectory() with Skip',
+        ];
+        foreach ($calls as $call) {
+            yield $call => [$call];
+        }
+    }
+
+    #[DataProvider('retriedCalls')]
+    public function testARefusedReconnectIsAFailedAttemptAndTheCallGoesOn(string $call): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        $this->dropSession();
+        $this->refusals = 2;
+
+        $this->transferWhole($client, $call);
+
+        self::assertSame([1, 2, 3], $policy->asked);
+        self::assertSame(2, $this->sessions);
+        self::assertSame(4, $this->connects);
+    }
+
+    /** Back after 60 ms: the second reconnect finds it only if both came after their delay of 40 ms. */
+    public function testTheDelaysOfThePolicyAreTheTimeTheServerHas(): void
+    {
+        $client = $this->client(new ExponentialBackoffRetryPolicy(maxRetries: 2, baseMs: 40, maxMs: 40, jitter: 0.0));
+        $this->dropSession();
+        $this->backAt = hrtime(true) + 60_000_000;
+
+        $this->transferWhole($client, 'upload()');
+
+        self::assertSame(2, $this->sessions);
+    }
+
+    #[DataProvider('retriedCalls')]
+    public function testThePolicyIsUsedUpWhenTheServerStaysGone(string $call): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        $this->dropSession();
+        $this->serverIsGone = true;
+
+        try {
+            $this->transferWhole($client, $call);
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame([1, 2, 3, 4, 5, 6], $policy->asked);
+            self::assertSame(6, $this->connects);
+        }
+    }
+
+    public function testAServerWhoseSftpSubsystemFailsIsAskedAgain(): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        $this->dropSession();
+        $this->subsystemFailures = 2;
+
+        $this->transferWhole($client, 'upload()');
+
+        self::assertSame([1, 2, 3], $policy->asked);
+        self::assertSame(2, $this->sessions);
+        self::assertSame(4, $this->connects);
+    }
+
+    public function testUploadStreamStartsAgainWhereTheStreamWasAfterRefusedReconnects(): void
+    {
+        $stream = fopen('php://memory', 'w+b');
+        self::assertNotFalse($stream);
+        fwrite($stream, 'HEADpayload');
+        fseek($stream, 4);
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy)->setChunkSize(4);
+        $this->refusals = 2;
+
+        $client->uploadStream($stream, '/to.txt', progress: $this->onFirst('progress', $this->dropSession(...)));
+
+        self::assertSame('payload', $this->fixture->readRemote('/to.txt'));
+        self::assertSame([1, 2, 3], $policy->asked);
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testAPipeTheCopyHasNotReachedIsSentAfterRefusedReconnects(): void
+    {
+        $pipe = popen('printf payload', 'r');
+        self::assertNotFalse($pipe);
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        $this->dropSession();
+        $this->refusals = 2;
+
+        try {
+            $client->uploadStream($pipe, '/to.txt');
+        } finally {
+            pclose($pipe);
+        }
+
+        self::assertSame('payload', $this->fixture->readRemote('/to.txt'));
+        self::assertSame([1, 2, 3], $policy->asked);
+    }
+
+    public function testAPipeInTheMiddleOfTheCopyIsNotWorthAReconnect(): void
+    {
+        $pipe = popen('printf payload', 'r');
+        self::assertNotFalse($pipe);
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy)->setChunkSize(4);
+
+        try {
+            $client->uploadStream($pipe, '/to.txt', progress: $this->onFirst('progress', $this->dropSession(...)));
+            self::fail('expected TransferException');
+        } catch (TransferException) {
+            self::assertSame([1], $policy->asked);
+            self::assertSame(1, $this->connects);
+        } finally {
+            pclose($pipe);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function callsWithoutASession(): iterable
+    {
+        foreach (['never connected', 'closed', 'given up by the policy'] as $state) {
+            foreach (self::retriedCalls() as [$call]) {
+                yield $call . ', ' . $state => [$call, $state];
+            }
+        }
+    }
+
+    #[DataProvider('callsWithoutASession')]
+    public function testACallWithoutASessionFailsAtOnce(string $call, string $state): void
+    {
+        $policy = $this->countingPolicy();
+        $client = new SftpClient(false, $this->ssh2, $policy);
+        if ($state !== 'never connected') {
+            $client = $this->client($policy);
+        }
+        if ($state === 'closed') {
+            $client->close();
+        }
+        if ($state === 'given up by the policy') {
+            $this->loseTheServer($client);
+            $this->serverIsGone = false;
+            $policy->asked = [];
+        }
+        $connects = $this->connects;
+
+        try {
+            $this->transferWhole($client, $call);
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Call connect() first', $e->getMessage());
+            self::assertSame([], $policy->asked);
+            self::assertSame($connects, $this->connects);
+        }
+    }
+
+    public function testAClientItsListenerClosedIsNotRetried(): void
+    {
+        $this->fixture->writeRemote('/from.txt', 'payload');
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy)->setChunkSize(4);
+        $close = function () use ($client): void {
+            $this->dropSession();
+            $client->close();
+        };
+
+        try {
+            $client->upload($this->fixture->rootDir . '/from.txt', '/to.txt', $this->onFirst('progress', $close));
+            self::fail('expected TransferException');
+        } catch (TransferException) {
+            self::assertSame([], $policy->asked);
+            self::assertSame(1, $this->connects);
+        }
+    }
+
+    /** The hasher calls the client, so its retry loop runs inside the upload's. */
+    public function testAHasherThatUsedThePolicyUpDoesNotStartItAgain(): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy)->setRemoteHasher($this->hasherAcrossADrop());
+        $this->serverIsGone = true;
+
+        try {
+            $this->transferWhole($client, 'upload()');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame([1, 2, 3, 4, 5, 6], $policy->asked);
+            self::assertSame(6, $this->connects);
+        }
+    }
+
+    public function testUploadArrivesWhenAHasherWaitsForTheServer(): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy)->setRemoteHasher($this->hasherAcrossADrop());
+        $this->refusals = 2;
+
+        $this->transferWhole($client, 'upload()');
+
+        self::assertSame([1, 2, 3], $policy->asked);
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testARejectedLoginAtAReconnectIsNotRetried(): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        $this->dropSession();
+        $this->serverRejectsLogins = true;
+
+        try {
+            $this->transferWhole($client, 'download()');
+            self::fail('expected AuthenticationException');
+        } catch (AuthenticationException) {
+            self::assertSame([1], $policy->asked);
+            self::assertSame(2, $this->connects);
+        }
+    }
+
+    public function testAnotherHostKeyAfterARefusedReconnectIsNotRetried(): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->clientThatMeetsAnotherKey($policy);
+        $this->dropSession();
+        $this->refusals = 1;
+
+        try {
+            $this->transferWhole($client, 'download()');
+            self::fail('expected HostKeyVerificationException');
+        } catch (HostKeyVerificationException) {
+            self::assertSame([1, 2], $policy->asked);
+            self::assertSame(3, $this->connects);
+        }
+    }
+
+    public function testAHasherThatMeetsAnotherHostKeyEndsTheUpload(): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->clientThatMeetsAnotherKey($policy)->setRemoteHasher($this->hasherAcrossADrop());
+
+        try {
+            $this->transferWhole($client, 'upload()');
+            self::fail('expected HostKeyVerificationException');
+        } catch (HostKeyVerificationException) {
+            self::assertSame([1], $policy->asked);
+            self::assertSame(2, $this->connects);
+        }
+    }
+
+    public function testDownloadDirectoryBestEffortMeetsAnotherHostKeyOnce(): void
+    {
+        $this->plantTree();
+        $policy = $this->countingPolicy();
+        $client = $this->clientThatMeetsAnotherKey($policy);
+
+        $result = $client->downloadDirectory('/tree', $this->local(), $this->dropAfterFirstFile(), bestEffort: true);
+
+        self::assertSame(
+            [HostKeyVerificationException::class, ConnectionException::class, ConnectionException::class],
+            $this->failureClasses($result),
+        );
+        self::assertSame([1], $policy->asked);
+        self::assertSame(2, $this->connects);
+    }
+
+    /**
+     * @return iterable<string, array{bool, int, list<int>}>
+     */
+    public static function connectsOfAConnectedClient(): iterable
+    {
+        yield 'its session is dead, one refusal' => [true, 1, [1]];
+        yield 'its session is dead, three refusals' => [true, 3, [1, 2, 3]];
+        yield 'its session is alive, one refusal' => [false, 1, [1]];
+    }
+
+    /** @param list<int> $asked */
+    #[DataProvider('connectsOfAConnectedClient')]
+    public function testConnectOpensOneNewSession(bool $dead, int $refusals, array $asked): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        if ($dead) {
+            $this->dropSession();
+        }
+        $this->refusals = $refusals;
+
+        $client->connect('example.com');
+
+        self::assertSame(2, $this->sessions);
+        self::assertSame($refusals + 2, $this->connects);
+        self::assertSame($asked, $policy->asked);
+    }
+
+    public function testADropAtEveryAttemptUsesThePolicyUp(): void
+    {
+        FakeSftpStreamWrapper::$beforeCall = function (string $made): void {
+            if ($made === 'open') {
+                $this->dropSession();
+            }
+        };
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+
+        try {
+            $this->transferWhole($client, 'upload()');
+            self::fail('expected TransferException');
+        } catch (TransferException) {
+            self::assertSame([1, 2, 3, 4, 5, 6], $policy->asked);
+            self::assertSame(6, $this->sessions);
+        }
+    }
+
+    public function testFailuresOnTheNewSessionAreRetriedOnIt(): void
+    {
+        $opens = 0;
+        FakeSftpStreamWrapper::$beforeCall = function (string $made, string $uri) use (&$opens): void {
+            if ($made !== 'open' || ++$opens > 3) {
+                return;
+            }
+            if ($opens === 1) {
+                $this->dropSession();
+            }
+            FakeSftpStreamWrapper::$openFailures[$uri] = true;
+        };
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+
+        $this->transferWhole($client, 'upload()');
+
+        self::assertSame([1, 2, 3], $policy->asked);
+        self::assertSame(2, $this->sessions);
+        self::assertSame(2, $this->connects);
+    }
+
     // ─── removeDirectoryTree() ────────────────────────────────────────
 
     #[DataProvider('dropsInsideTheListing')]
@@ -1089,12 +1481,12 @@ final class DeadSessionTest extends TestCase
 
         self::assertSame($this->sources($existing), $this->failedPaths($result));
         self::assertSame(array_fill(0, 2, ConnectionException::class), $this->failureClasses($result));
-        // Only the first of them can reconnect: the other must not wait for
-        // the policy without a session.
-        self::assertSame([1], $policy->asked);
+        // The first of them uses the policy up. The other has no session
+        // and must not wait for the policy again.
+        self::assertSame([1, 2, 3, 4, 5, 6], $policy->asked);
     }
 
-    public function testUploadDirectoryBestEffortAsksOncePerDirectoryWhenTheServerStaysGone(): void
+    public function testUploadDirectoryBestEffortUsesThePolicyUpOnceForAllDirectoriesWhenTheServerStaysGone(): void
     {
         foreach (['one', 'two', 'three'] as $name) {
             mkdir($this->source() . '/' . $name, recursive: true);
@@ -1108,7 +1500,7 @@ final class DeadSessionTest extends TestCase
         $result = $client->uploadDirectory($this->source(), '/dst', createRemoteDir: false, bestEffort: true);
 
         self::assertSame(array_fill(0, 3, ConnectionException::class), $this->failureClasses($result));
-        self::assertSame([1, 1, 1], $policy->asked);
+        self::assertSame([1, 2, 3, 4, 5, 6], $policy->asked);
     }
 
     public function testUploadDirectorySendsTheFilesWhenALiveServerCanNeitherStatNorCreateTheRemoteDir(): void
@@ -1732,7 +2124,95 @@ final class DeadSessionTest extends TestCase
     }
 
     /**
-     * Retries five times after 1 ms and records each question.
+     * Runs a call of {@see retriedCalls()} and checks that all of it
+     * arrived. The fake server shares its root with the local side, so one
+     * pair of paths serves both directions.
+     */
+    private function transferWhole(SftpClient $client, string $call): void
+    {
+        switch ($call) {
+            case 'walk()':
+                $this->plantTree();
+                self::assertSame($this->wholeTree(), $this->entries($client->walk('/tree')));
+
+                return;
+            case 'downloadDirectory()':
+                $this->plantTree();
+                $this->assertTreeArrived($client->downloadDirectory('/tree', $this->local()));
+
+                return;
+            case 'uploadDirectory()':
+                [$new, $existing] = $this->plantUpload();
+                $result = $client->uploadDirectory($this->source(), '/dst');
+                self::assertSame(3, $result->filesTransferred);
+                foreach ([$new, ...$existing] as $name) {
+                    self::assertSame('LOCAL ' . $name, $this->fixture->readRemote('/dst/' . $name));
+                }
+
+                return;
+            case 'uploadDirectory() with Skip':
+                [$new, $existing] = $this->plantUpload();
+                $result = $client->uploadDirectory($this->source(), '/dst', onConflict: ConflictPolicy::Skip);
+                $this->assertKeptAndSkipped($result, $new, $existing);
+
+                return;
+        }
+
+        $this->fixture->writeRemote('/from.txt', 'payload');
+        if ($call === 'resumeUpload()') {
+            $this->fixture->writeRemote('/.to.txt.resume', 'pay');
+        }
+        if ($call === 'resumeDownload()') {
+            $this->fixture->writeRemote('/to.txt', 'pay');
+        }
+        [$from, $to] = [$this->fixture->rootDir . '/from.txt', $this->fixture->rootDir . '/to.txt'];
+        match ($call) {
+            'upload()' => $client->upload($from, '/to.txt'),
+            'uploadStream()' => $client->uploadStream(fopen($from, 'rb'), '/to.txt'),
+            'resumeUpload()' => $client->resumeUpload($from, '/to.txt'),
+            'scpUpload()' => $client->scpUpload($from, '/to.txt'),
+            'download()' => $client->download('/from.txt', $to),
+            'downloadStream()' => $client->downloadStream('/from.txt', fopen($to, 'wb')),
+            'resumeDownload()' => $client->resumeDownload('/from.txt', $to),
+            'scpDownload()' => $client->scpDownload('/from.txt', $to),
+        };
+        self::assertSame('payload', $this->fixture->readRemote('/to.txt'));
+    }
+
+    /** Leaves the client without a session: the server is gone until the policy gives up. */
+    private function loseTheServer(SftpClient $client): void
+    {
+        $this->dropSession();
+        $this->serverIsGone = true;
+
+        try {
+            $client->download('/from.txt', $this->fixture->rootDir . '/to.txt');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+        }
+    }
+
+    /** Pins the host key of its first session. Every later session shows another one. */
+    private function clientThatMeetsAnotherKey(RetryPolicyInterface $policy): SftpClient
+    {
+        [$pinned, $other] = [str_repeat('a', 40), str_repeat('b', 40)];
+        $this->ssh2->method('fingerprintFlags')->willReturn(1);
+        $this->ssh2->method('fingerprint')->willReturnCallback(
+            fn(): string => $this->sessions === 0 ? $pinned : $other,
+        );
+        $client = new SftpClient(false, $this->ssh2, $policy);
+        $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+
+        return $client->connect(
+            'example.com',
+            expectedFingerprint: $pinned,
+            fingerprintAlgorithm: FingerprintAlgorithm::Sha1,
+        );
+    }
+
+    /**
+     * Retries five times after 1 ms and records each question. The 20th
+     * question throws, so that a loop without an end fails its test.
      *
      * @return RetryPolicyInterface&object{asked: list<int>}
      */
@@ -1745,6 +2225,9 @@ final class DeadSessionTest extends TestCase
             public function nextDelayMs(int $attempt, SshException $lastError): int
             {
                 $this->asked[] = $attempt;
+                if (\count($this->asked) === 20) {
+                    throw new \LogicException('the retry loop does not end');
+                }
 
                 return $attempt > 5 ? 0 : 1;
             }
