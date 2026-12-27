@@ -460,10 +460,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         // get re-resolved per connect() — necessary for callers connecting to
         // different hosts on the same client instance, or for loaders that
         // rotate tokens. Otherwise fall back to whatever setCredentials() set.
-        if ($this->credentialsLoader !== null) {
-            $this->credentials = $this->credentialsLoader->load($host);
-        }
-        if ($this->credentials === null) {
+        $credentials = $this->credentialsLoader !== null
+            ? $this->credentialsLoader->load($host)
+            : $this->credentials;
+        if ($credentials === null) {
             throw new ConfigurationException(
                 'Credentials must be set before calling connect(); use setCredentials() or setCredentialsLoader().',
             );
@@ -491,11 +491,19 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             );
         }
 
+        // Let the old session go first: a connect() that fails must not leave
+        // the client on it. Not close(): a progress listener can call connect()
+        // while a stream of the old session is open, and ssh2_disconnect()
+        // under an open stream crashes PHP.
+        $this->sftp = null;
+        $this->sshSession = null;
+
         // Open the per-connection log scope ONCE; retries reuse the same id
         // so a single aggregator query sees the whole attempt sequence.
         $this->correlationId = bin2hex(random_bytes(8));
         $this->host = $host;
         $this->port = $port;
+        $this->credentials = $credentials;
         $this->timeoutSeconds = $timeoutSeconds;
         $this->expectedFingerprint = $expectedFingerprint;
         $this->fingerprintFlags = $fingerprintFlags;
@@ -504,7 +512,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $this->onUnknownHost = $onUnknownHost;
         $this->securityProfile = $securityProfile;
 
-        $this->log('info', 'SSH connect attempt', ['mode' => $this->credentials->getMode()->name]);
+        $this->log('info', 'SSH connect attempt', ['mode' => $credentials->getMode()->name]);
 
         $this->retry('connect', static fn(): true => true, connect: true);
 
