@@ -2826,10 +2826,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      *   validation, refused host key), propagate immediately.
      * - If there is no session and none is due, propagate as well: the
      *   client never connected, was closed, or an earlier call ended on a
-     *   failed reconnect. Waiting cannot help. This looks at the
-     *   session now and not at the start of the loop, because a remote
-     *   hasher or a progress listener can use the client, and lose its
-     *   session, inside $operation.
+     *   failed reconnect. Waiting cannot help. This looks at the session
+     *   now and not at the start of the loop, because a remote hasher or a
+     *   progress listener can use the client, and lose its session, inside
+     *   $operation.
      * - Otherwise ask the policy for the next delay. 0 means "give up";
      *   propagate the most recent exception.
      * - Then ask $mayRetry, when given. false means the operation cannot

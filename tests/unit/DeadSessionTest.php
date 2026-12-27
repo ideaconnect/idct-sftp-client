@@ -23,6 +23,7 @@ use IDCT\Networking\Ssh\Exception\SshException;
 use IDCT\Networking\Ssh\Exception\TransferException;
 use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
 use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
+use IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
@@ -59,6 +60,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(AuthMode::class)]
 #[UsesClass(Credentials::class)]
 #[UsesClass(RedownloadRemoteHasher::class)]
+#[UsesClass(ExponentialBackoffRetryPolicy::class)]
 #[UsesClass(NoRetryPolicy::class)]
 #[UsesClass(DirectoryFailure::class)]
 #[UsesClass(DownloadResult::class)]
@@ -102,6 +104,9 @@ final class DeadSessionTest extends TestCase
     /** How many of the next connects are refused before the server is back. */
     private int $refusals = 0;
 
+    /** Connects are refused until then, on the clock of hrtime(). */
+    private int $backAt = 0;
+
     /** How many of the next sessions get no SFTP subsystem. */
     private int $subsystemFailures = 0;
 
@@ -126,7 +131,7 @@ final class DeadSessionTest extends TestCase
                 return false;
             }
 
-            return $this->serverIsGone ? false : new \stdClass();
+            return $this->serverIsGone || hrtime(true) < $this->backAt ? false : new \stdClass();
         });
         $this->ssh2->method('authPassword')->willReturnCallback(fn(): bool => ! $this->serverRejectsLogins);
         $this->ssh2->method('sftp')->willReturnCallback(function (object $session): object|false {
@@ -809,6 +814,18 @@ final class DeadSessionTest extends TestCase
         self::assertSame([1, 2, 3], $policy->asked);
         self::assertSame(2, $this->sessions);
         self::assertSame(4, $this->connects);
+    }
+
+    /** Back after 60 ms: the second reconnect finds it only if both came after their delay of 40 ms. */
+    public function testTheDelaysOfThePolicyAreTheTimeTheServerHas(): void
+    {
+        $client = $this->client(new ExponentialBackoffRetryPolicy(maxRetries: 2, baseMs: 40, maxMs: 40, jitter: 0.0));
+        $this->dropSession();
+        $this->backAt = hrtime(true) + 60_000_000;
+
+        $this->transferWhole($client, 'upload()');
+
+        self::assertSame(2, $this->sessions);
     }
 
     #[DataProvider('retriedCalls')]
