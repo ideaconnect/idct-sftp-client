@@ -16,6 +16,7 @@ use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\AuthenticationException;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
+use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\SshException;
 use IDCT\Networking\Ssh\Exception\TransferException;
@@ -187,7 +188,7 @@ interface SftpClientInterface
      *     {@see FingerprintEncoding::Raw}: exactly 16, 20 or 32 bytes,
      *     compared byte for byte. OpenSSH's `SHA256:<base64>` form
      *     (`ssh-keygen -l`) is not accepted. A mismatch disconnects and raises
-     *     {@see ConnectionException}.
+     *     {@see HostKeyVerificationException}, without a retry.
      * @param FingerprintAlgorithm $fingerprintAlgorithm Hash of `$expectedFingerprint`.
      *     The default, {@see FingerprintAlgorithm::Sha256}, needs ext-ssh2
      *     1.6.1 or later; with an older ext-ssh2 a SHA-256 pin raises
@@ -197,10 +198,12 @@ interface SftpClientInterface
      * @param string|null $knownHostsFile When set, the server's host key is
      *     verified against this file (OpenSSH `known_hosts` format, plus the
      *     library's own `sha1-fpr` TOFU entries). Mismatch always raises
-     *     {@see ConnectionException}; unknown hosts follow `$onUnknownHost`.
+     *     {@see HostKeyVerificationException}, without a retry; unknown hosts
+     *     follow `$onUnknownHost`.
      * @param UnknownHostPolicy $onUnknownHost What to do when the host is
-     *     not in `$knownHostsFile`. Default `Reject` raises; `TrustOnFirstUse`
-     *     appends the new fingerprint and proceeds.
+     *     not in `$knownHostsFile`. Default `Reject` raises
+     *     {@see HostKeyVerificationException}, without a retry;
+     *     `TrustOnFirstUse` appends the new fingerprint and proceeds.
      * @param SecurityProfile|null $securityProfile Cipher / MAC / KEX /
      *     host-key allow-list preset. `null` (default) and
      *     {@see SecurityProfile::Compatible} both leave the libssh2 defaults
@@ -210,8 +213,9 @@ interface SftpClientInterface
      *
      * @throws ConfigurationException credentials not set, a pin of the wrong shape,
      *     an algorithm the loaded ext-ssh2 cannot compute
-     * @throws ConnectionException tcp/handshake failure, fingerprint mismatch, known-hosts mismatch,
-     *     unknown host under Reject policy
+     * @throws HostKeyVerificationException fingerprint mismatch, known-hosts mismatch,
+     *     unknown host under Reject policy (a ConnectionException that is never retried)
+     * @throws ConnectionException tcp/handshake failure, unreadable host key, no SFTP subsystem
      * @throws AuthenticationException auth rejected
      */
     public function connect(

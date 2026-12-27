@@ -16,9 +16,11 @@ use IDCT\Networking\Ssh\Directory\RemoteEntry;
 use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
 use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
+use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\SshException;
 use IDCT\Networking\Ssh\Exception\TransferException;
+use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
 use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
@@ -64,6 +66,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(SymlinkPolicy::class)]
 #[UsesClass(UploadResult::class)]
 #[UsesClass(ConnectionException::class)]
+#[UsesClass(HostKeyVerificationException::class)]
 #[UsesClass(RemoteFilesystemException::class)]
 #[UsesClass(SshException::class)]
 #[UsesClass(TransferException::class)]
@@ -548,6 +551,34 @@ final class DeadSessionTest extends TestCase
 
         self::assertSame('payload', $this->fixture->readRemote('/got.txt'));
         self::assertSame(2, $this->sessions);
+    }
+
+    public function testDownloadStopsWhenTheNewSessionShowsAnotherHostKey(): void
+    {
+        $this->fixture->writeRemote('/x.txt', 'payload');
+        [$pinned, $other] = [str_repeat('a', 40), str_repeat('b', 40)];
+        $this->ssh2->method('fingerprintFlags')->willReturn(1);
+        $this->ssh2->method('fingerprint')->willReturnOnConsecutiveCalls($pinned, $other);
+        $this->ssh2->expects(self::exactly(2))->method('connect');
+        $policy = $this->countingPolicy();
+        $client = new SftpClient(false, $this->ssh2, $policy);
+        $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+        $client->connect(
+            'example.com',
+            expectedFingerprint: $pinned,
+            fingerprintAlgorithm: FingerprintAlgorithm::Sha1,
+        );
+        $this->dropSession();
+
+        try {
+            $client->download('/x.txt', $this->fixture->rootDir . '/got.txt');
+            self::fail('expected HostKeyVerificationException');
+        } catch (HostKeyVerificationException) {
+            // One question for the drop, none for the refused key.
+            self::assertSame([1], $policy->asked);
+            self::assertSame(1, $this->sessions);
+            self::assertFalse($this->fixture->remoteExists('/got.txt'));
+        }
     }
 
     public function testDownloadStreamReconnectsWhenTheSessionDroppedBeforeTheCall(): void

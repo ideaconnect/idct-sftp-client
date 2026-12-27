@@ -10,8 +10,9 @@
  * The failure is simulated by wrapping the Ssh2FunctionsInterface
  * with a decorator whose connect() returns false on the first call
  * only. SftpClient turns that into a ConnectionException ("Could not
- * connect to ..."), and every ConnectionException is retryable, so
- * the client asks the policy for a delay and connects again.
+ * connect to ..."), which is retryable (only a refused host key, a
+ * HostKeyVerificationException, is not), so the client asks the policy
+ * for a delay and connects again.
  */
 
 declare(strict_types=1);

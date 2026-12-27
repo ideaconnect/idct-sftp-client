@@ -444,6 +444,31 @@
     now sees the partial's name and has to be changed.
   - Unchanged: downloads, and `upload()` with atomic uploads off.
 
+* A refused host key ends `connect()` at the first handshake and has an
+  exception class of its own, `HostKeyVerificationException` (#82). A
+  wrong `expectedFingerprint`, a key that does not match the `known_hosts`
+  file and an unknown host under `UnknownHostPolicy::Reject` were retried
+  like a network error. With the default policy that made 6 handshakes
+  with about 6 seconds of waiting between them, and the exception was the
+  same class as for a server that is down.
+  - Who sees a change: callers of `connect()` with a pin or a
+    `known_hosts` file, and a policy that retries (the default one does).
+    A refused key now fails after one handshake, with one log record
+    about it instead of six.
+  - The new class extends `ConnectionException`, so
+    `catch (ConnectionException)` still catches it. Catch the new class
+    first to tell a refused key from a failed connection.
+  - Look before you upgrade if several servers with different keys answer
+    under one name and you pin one of them: a retry could reach the right
+    one, and now the first wrong key ends the call. Use a `known_hosts`
+    file with all their keys instead of the pin.
+  - When a session drops and the reconnect meets another key, that is one
+    handshake, as before, and the exception is now the new class. In a
+    `bestEffort` `downloadDirectory()` only the first failure has it. The
+    entries after it have no session and fail with `ConnectionException`.
+  - A host key that cannot be read is still a plain `ConnectionException`
+    and still retried.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`
@@ -529,9 +554,10 @@
   instead of a failed `sftpRename()`, since #34 made the rename
   message no longer match `RetryClassifier`'s allowlist (`#33`'s
   changelog entry already notes that the example loads again).
-  `ConnectionException` is always retried regardless of its message,
-  so the example shows a retry again: one `retry decision` line
-  between the connect section and `connect completed.` (#42).
+  A failed connect is a `ConnectionException`, which is retried
+  whatever its message says, so the example shows a retry again: one
+  `retry decision` line between the connect section and
+  `connect completed.` (#42).
 * `UnknownHostPolicy::TrustOnFirstUse`'s docblock and the step of the
   first `known-hosts.feature` scenario named the keytype of the
   trust-on-first-use entry `sha256-fpr`. The library writes `sha1-fpr`

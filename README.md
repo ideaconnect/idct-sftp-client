@@ -240,10 +240,11 @@ ECDSA and RSA keys, and libssh2 1.11 picks ECDSA there), and the pin does
 not match. A mismatch message shows the digest of whatever key the server
 sent: check that key out of band too before you pin it.
 
-A wrong pin of the right shape disconnects and throws `ConnectionException`
-— the auth handshake never starts. A pin of the wrong shape (or a SHA-256
-pin without ext-ssh2 1.6.1) throws `ConfigurationException` before
-connecting, and is not retried.
+A wrong pin of the right shape disconnects and throws
+`HostKeyVerificationException` — the auth handshake never starts, and the
+connection is not retried. A pin of the wrong shape (or a SHA-256 pin
+without ext-ssh2 1.6.1) throws `ConfigurationException` before connecting,
+and is not retried either.
 
 For persistent host pinning across runs, use an OpenSSH-format
 `known_hosts` file:
@@ -261,8 +262,13 @@ $client->connect(
 
 `TrustOnFirstUse` appends a custom `sha1-fpr` entry on first connection.
 On subsequent connects the entry is matched. A key change at the same
-host raises `ConnectionException` regardless of policy — mismatch is
-always treated as a MITM signal.
+host raises `HostKeyVerificationException` regardless of policy — mismatch
+is always treated as a MITM signal. An unknown host under `Reject` raises
+it too. Neither is retried.
+
+If several servers with different keys answer under one name, use a
+`known_hosts` file with all their keys instead of a pin: a pin holds one
+key, and the first server that shows another one ends the call.
 
 > **Why SHA-1, not SHA-256:** `SSH2_FINGERPRINT_SHA256` only exists from
 > ext-ssh2 1.6.1 on; the library's floor is `ext-ssh2 >= 1.4`. The
@@ -603,8 +609,11 @@ $client->setRetryPolicy(new NoRetryPolicy());
 The retry helper:
 
 1. **Never retries** `AuthenticationException`, `ConfigurationException`,
-   or `InvalidPathException` — those are caller bugs, not transient.
-2. **Always retries** `ConnectionException` (transport-level).
+   or `InvalidPathException` — those are caller bugs, not transient. Nor
+   `HostKeyVerificationException`: the caller did nothing wrong there, but
+   the server showed a host key you do not trust, and a retry is no way
+   around that.
+2. **Retries** every other `ConnectionException` (transport-level).
 3. Retries `TransferException` only on a curated message-fragment
    allowlist (`Failed to copy`, `Unable to open remote`,
    `Could not SCP-download`, `Could not SCP-upload`) — anything else
@@ -767,7 +776,8 @@ All errors are typed exceptions extending `IDCT\Networking\Ssh\Exception\SshExce
 | Exception                    | When                                          |
 |------------------------------|-----------------------------------------------|
 | `ConfigurationException`     | Missing credentials, bad mode, invalid key path, a fingerprint pin of the wrong shape or one the loaded ext-ssh2 cannot compute |
-| `ConnectionException`        | TCP/handshake failure, fingerprint mismatch, no SFTP session yet, login directory not reported, dropped session that was not restored |
+| `ConnectionException`        | TCP/handshake failure, unreadable host key, no SFTP session yet, login directory not reported, dropped session that was not restored |
+| `HostKeyVerificationException` | The server's host key was refused: fingerprint mismatch, `known_hosts` mismatch, unknown host under `UnknownHostPolicy::Reject` (extends `ConnectionException`) |
 | `AuthenticationException`    | `ssh2_auth_*` rejected the credentials        |
 | `TransferException`          | Upload / download / SCP failure               |
 | `RemoteFilesystemException`  | Remote stat / mkdir / rmdir / rename / unlink / list failure |
@@ -778,6 +788,8 @@ use IDCT\Networking\Ssh\Exception;
 
 try {
     $client->download('/data/big.bin', '/local/big.bin');
+} catch (Exception\HostKeyVerificationException $e) {
+    // refused host key: alert, do not reconnect (a ConnectionException too, so catch it first)
 } catch (Exception\ConnectionException) {
     // reconnect
 } catch (Exception\TransferException $e) {

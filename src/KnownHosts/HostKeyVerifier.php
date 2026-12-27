@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace IDCT\Networking\Ssh\KnownHosts;
 
 use IDCT\Networking\Ssh\Exception\ConnectionException;
+use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
 
 /**
@@ -24,11 +25,13 @@ use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
  *  4. On `NoEntries` + {@see UnknownHostPolicy::TrustOnFirstUse}:
  *     appends a fresh entry and returns a verification flagged
  *     `tofuAppended: true`.
- *  5. On `Mismatch`, `NoEntries` + `Reject`, or an unreadable
- *     fingerprint: throws {@see ConnectionException}. The verifier
- *     does NOT call `disconnect()` — session cleanup is the caller's
- *     responsibility (only the caller knows whether retries / lazy
- *     reconnects should preserve or tear down the resource).
+ *  5. On `Mismatch` or `NoEntries` + `Reject`: throws
+ *     {@see HostKeyVerificationException}, which is never retried. On an
+ *     unreadable fingerprint: throws a plain {@see ConnectionException},
+ *     which is. The verifier does NOT call `disconnect()` — session
+ *     cleanup is the caller's responsibility (only the caller knows
+ *     whether retries / lazy reconnects should preserve or tear down the
+ *     resource).
  *
  * Logging is also the caller's responsibility. The verifier returns
  * structured data (or throws); `SftpClient` decides log level and
@@ -39,7 +42,8 @@ final class HostKeyVerifier
     /**
      * @param resource $session
      *
-     * @throws ConnectionException for any failure mode listed above.
+     * @throws HostKeyVerificationException a mismatch, or an unknown host under `Reject`
+     * @throws ConnectionException the fingerprint could not be read
      */
     public static function verify(
         mixed $session,
@@ -66,7 +70,7 @@ final class HostKeyVerifier
         $decision = $hostsFile->verifyHost($host, $port, $fp);
 
         if ($decision === HostKeyDecision::Mismatch) {
-            throw new ConnectionException(\sprintf(
+            throw new HostKeyVerificationException(\sprintf(
                 'Known-hosts mismatch for %s:%d. The server presented a key (%s) that '
                 . 'does not match any entry for this host in %s. Refusing connection.',
                 $host,
@@ -78,7 +82,7 @@ final class HostKeyVerifier
 
         if ($decision === HostKeyDecision::NoEntries) {
             if ($onUnknownHost === UnknownHostPolicy::Reject) {
-                throw new ConnectionException(\sprintf(
+                throw new HostKeyVerificationException(\sprintf(
                     'Unknown host %s:%d (fingerprint %s) not present in %s. Pass '
                     . 'UnknownHostPolicy::TrustOnFirstUse to accept new hosts.',
                     $host,

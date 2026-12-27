@@ -24,7 +24,7 @@ use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
 use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\AuthenticationException;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
-use IDCT\Networking\Ssh\Exception\ConnectionException;
+use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\Exception\InvalidPathException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\SshException;
@@ -1001,7 +1001,7 @@ final class SftpContext implements Context
     #[Then('/^a known-hosts rejection is reported$/')]
     public function knownHostsRejectionReported(): void
     {
-        Assert::assertInstanceOf(ConnectionException::class, $this->lastError);
+        Assert::assertInstanceOf(HostKeyVerificationException::class, $this->lastError);
         $msg = $this->lastError->getMessage();
         Assert::assertTrue(
             str_contains($msg, 'Unknown host'),
@@ -1012,7 +1012,7 @@ final class SftpContext implements Context
     #[Then('/^a known-hosts mismatch is reported$/')]
     public function knownHostsMismatchReported(): void
     {
-        Assert::assertInstanceOf(ConnectionException::class, $this->lastError);
+        Assert::assertInstanceOf(HostKeyVerificationException::class, $this->lastError);
         $msg = $this->lastError->getMessage();
         Assert::assertTrue(
             str_contains($msg, 'Known-hosts mismatch'),
@@ -1262,7 +1262,7 @@ final class SftpContext implements Context
     #[Then('/^the connection fails with a fingerprint mismatch$/')]
     public function fingerprintMismatch(): void
     {
-        Assert::assertInstanceOf(ConnectionException::class, $this->lastError);
+        Assert::assertInstanceOf(HostKeyVerificationException::class, $this->lastError);
         Assert::assertStringContainsString('fingerprint mismatch', $this->lastError->getMessage());
     }
 
