@@ -179,6 +179,13 @@ interface SftpClientInterface
     public function getChunkSize(): int;
 
     /**
+     * Open a session, in place of the one the client had. A connect() that
+     * fails leaves the client without a session: a transfer call after it
+     * throws {@see ConnectionException} at once. Only one that is refused
+     * before it connects (a pin of the wrong shape, one the loaded ext-ssh2
+     * cannot check, a credentials loader that throws) leaves the client as
+     * it was.
+     *
      * @param string|null $expectedFingerprint Pin the server's host key: the
      *     digest of its key blob in `$fingerprintAlgorithm`, checked before
      *     authentication starts. With {@see FingerprintEncoding::Hex}: 32, 40

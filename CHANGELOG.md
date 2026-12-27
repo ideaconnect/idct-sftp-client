@@ -519,6 +519,19 @@
   - Unchanged: a rejected login or a refused host key at a reconnect ends
     the call at once, and `NoRetryPolicy` makes no reconnect.
 
+* A `connect()` that fails leaves the client without a session (#94). It
+  kept the session the client had: a caller that caught the exception of
+  a `connect()` to a second server and went on worked on the first one,
+  while the log named the second. The next file or transfer call now
+  throws `ConnectionException` ("Call connect() first") at once.
+  - Who sees a change: callers that catch the exception of a `connect()`
+    on a connected client and go on without another one. That includes a
+    `connect()` to the same server, for example to renew the session.
+    Call `connect()` again there, also to go back to the first server.
+  - A `connect()` that is refused before it connects (a malformed pin, a
+    SHA-256 pin with an ext-ssh2 older than 1.6.1, a credentials loader
+    that throws) leaves the client on its server.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`
