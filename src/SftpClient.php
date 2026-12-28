@@ -699,13 +699,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         $this->log('debug', 'SSH disconnect');
 
+        $this->sftp = null;
+        $this->sshSession = null;
         $this->closedSessions[] = [$session, [
             'correlation_id' => $this->correlationId,
             'host' => $this->host,
             'port' => $this->port,
         ]];
-        $this->sftp = null;
-        $this->sshSession = null;
         $this->correlationId = null;
         $this->host = null;
         $this->port = null;
@@ -2917,9 +2917,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     }
 
     /**
-     * Runs an operation in the retry loop of {@see runAttempts()}. The
-     * outermost call ends the sessions that were closed meanwhile: every
-     * stream the operation opened is closed by then.
+     * Runs an operation in the retry loop of {@see runAttempts()}, which
+     * explains the parameters. The outermost call ends the sessions that were
+     * closed meanwhile: every stream the operation opened is closed by then.
      *
      * @template T
      * @param \Closure(): T $operation
