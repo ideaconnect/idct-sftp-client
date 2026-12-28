@@ -567,7 +567,7 @@
   - Who sees a change: callers with ext-ssh2 1.6.0 or later, where this
     did not crash. `remove()` and `rename()` could throw
     `RemoteFilesystemException` and leave the file as it was; they finish
-    now. `getFileList()` could return only some of the names, and
+    now. `getFileList()` could return only some of the names or none, and
     `removeDirectoryTree()` threw `RemoteFilesystemException`.
   - `removeDirectoryTree()` also stops when the handler connects again.
     It used to go on over the new session, and when that was on another
