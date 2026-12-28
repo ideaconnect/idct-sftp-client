@@ -183,6 +183,17 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** @var list<string> partials the running upload could not delete: its session was dead */
     private array $partialsLeft = [];
 
+    /** How many calls of {@see retry()} are running, one inside the other. */
+    private int $callsRunning = 0;
+
+    /**
+     * Sessions {@see close()} has dropped and that are still to be ended,
+     * each with the log scope it had.
+     *
+     * @var list<array{resource, array<string, mixed>}>
+     */
+    private array $closedSessions = [];
+
     /** Retry policy wrapping connect / upload / download / scp; defaulted in the constructor. */
     private RetryPolicyInterface $retryPolicy;
 
@@ -492,11 +503,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         }
 
         // Let the old session go first: a connect() that fails must not leave
-        // the client on it. Not close(): a progress listener can call connect()
-        // while a stream of the old session is open, and ssh2_disconnect()
-        // under an open stream crashes PHP.
-        $this->sftp = null;
-        $this->sshSession = null;
+        // the client on it.
+        $this->close();
 
         // Open the per-connection log scope ONCE; retries reuse the same id
         // so a single aggregator query sees the whole attempt sequence.
@@ -691,28 +699,50 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         $this->log('debug', 'SSH disconnect');
 
+        $this->closedSessions[] = [$session, [
+            'correlation_id' => $this->correlationId,
+            'host' => $this->host,
+            'port' => $this->port,
+        ]];
         $this->sftp = null;
         $this->sshSession = null;
-
-        try {
-            $this->ssh2->disconnect($session);
-        } catch (\Throwable $e) {
-            // Best-effort: the peer may already be gone. Suppressing here is intentional;
-            // every other error path in this class surfaces the failure. Log at
-            // warning so unexpected disconnects are visible in aggregation.
-            $this->log('warning', 'SSH disconnect threw (peer likely already gone)', [
-                'exception' => $e::class,
-                'reason' => $e->getMessage(),
-            ]);
-        }
-
-        // Clear the connection-scoped log context AFTER the final disconnect log
-        // so the correlation_id is still attached to that record.
         $this->correlationId = null;
         $this->host = null;
         $this->port = null;
 
+        if ($this->callsRunning === 0) {
+            $this->endClosedSessions();
+        }
+
         return $this;
+    }
+
+    /**
+     * Ends the sessions {@see close()} has dropped. Never while a call runs:
+     * a progress listener or a signal handler can call close() with a stream
+     * of the session open, and ext-ssh2 before 1.6.0 crashes PHP at the next
+     * use of that stream. Dropping the handles is not enough either: those
+     * versions keep a reference to the session for every `stat()` of an
+     * `ssh2.sftp://` path, and it would stay on the server until PHP ends.
+     */
+    private function endClosedSessions(): void
+    {
+        while (($closed = array_shift($this->closedSessions)) !== null) {
+            [$session, $scope] = $closed;
+
+            try {
+                $this->ssh2->disconnect($session);
+            } catch (\Throwable $e) {
+                // Best-effort: the peer may already be gone. Suppressing here is intentional;
+                // every other error path in this class surfaces the failure. Log at
+                // warning so unexpected disconnects are visible in aggregation.
+                $this->log('warning', 'SSH disconnect threw (peer likely already gone)', [
+                    ...$scope,
+                    'exception' => $e::class,
+                    'reason' => $e->getMessage(),
+                ]);
+            }
+        }
     }
 
     /** {@inheritDoc} */
@@ -764,6 +794,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $progress?->started('download', $remoteSize);
 
         try {
+            $this->requireSftp(); // the listener can have closed the client
             $remoteStream = @fopen($remoteUri, 'rb');
             if ($remoteStream === false) {
                 throw new TransferException('Unable to open remote file: ' . $remoteFilePath);
@@ -782,6 +813,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         $this->chunkSize,
                         $progress,
                         'Failed to copy remote stream to local file: ' . $savePath,
+                        $this->requireSftp(...),
                     );
                 } finally {
                     fclose($localStream);
@@ -889,6 +921,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $placed = true;
 
         try {
+            $this->requireSftp(); // the listener can have closed the client
             $localStream = @fopen($localFilePath, 'rb');
             if ($localStream === false) {
                 throw new TransferException('Unable to open local file for reading: ' . $localFilePath);
@@ -907,6 +940,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         $this->chunkSize,
                         $progress,
                         'Failed to copy local stream to remote file: ' . $writePath,
+                        $this->requireSftp(...),
                     );
                 } finally {
                     fclose($remoteStream);
@@ -1031,6 +1065,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $copied = 0;
 
         try {
+            $this->requireSftp(); // the listener can have closed the client
             $remoteStream = @fopen($remoteUri, 'wb');
             if ($remoteStream === false) {
                 throw new TransferException('Unable to open remote file for writing: ' . $writePath);
@@ -1044,6 +1079,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     $this->chunkSize,
                     $progress,
                     'Failed to copy local stream to remote file: ' . $writePath,
+                    $this->requireSftp(...),
                 );
             } finally {
                 fclose($remoteStream);
@@ -1178,6 +1214,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $copied = 0;
 
         try {
+            $this->requireSftp(); // the listener can have closed the client
             $remoteStream = @fopen($remoteUri, 'rb');
             if ($remoteStream === false) {
                 throw new TransferException('Unable to open remote file: ' . $remoteFilePath);
@@ -1191,6 +1228,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     $this->chunkSize,
                     $progress,
                     'Failed to copy remote stream to caller stream for: ' . $remoteFilePath,
+                    $this->requireSftp(...),
                 );
             } finally {
                 fclose($remoteStream);
@@ -1295,6 +1333,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         // call can pick up where this attempt left off. A checksum
         // mismatch deletes it before it gets here.
         try {
+            $this->requireSftp(); // the listener can have closed the client
             $localStream = @fopen($localFilePath, 'rb');
             if ($localStream === false) {
                 throw new TransferException('Unable to open local file for reading: ' . $localFilePath);
@@ -1356,6 +1395,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         $this->chunkSize,
                         $progress,
                         'Failed to copy local stream to remote file: ' . $partialPath,
+                        $this->requireSftp(...),
                     );
                 } finally {
                     fclose($remoteStream);
@@ -1508,6 +1548,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $progress?->started('resumeDownload', $remoteSize);
 
         try {
+            $this->requireSftp(); // the listener can have closed the client
             $remoteUri = $this->remoteStreamUri($sftp, $remoteFilePath);
             $remoteStream = @fopen($remoteUri, 'rb');
             if ($remoteStream === false) {
@@ -1543,6 +1584,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         $this->chunkSize,
                         $progress,
                         'Failed to copy remote stream to local file: ' . $savePath,
+                        $this->requireSftp(...),
                     );
                 } finally {
                     fclose($localStream);
@@ -2875,6 +2917,33 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     }
 
     /**
+     * Runs an operation in the retry loop of {@see runAttempts()}. The
+     * outermost call ends the sessions that were closed meanwhile: every
+     * stream the operation opened is closed by then.
+     *
+     * @template T
+     * @param \Closure(): T $operation
+     * @param (\Closure(): bool)|null $mayRetry
+     * @return T
+     */
+    private function retry(
+        string $opName,
+        \Closure $operation,
+        ?\Closure $mayRetry = null,
+        bool $connect = false,
+    ): mixed {
+        ++$this->callsRunning;
+
+        try {
+            return $this->runAttempts($opName, $operation, $mayRetry, $connect);
+        } finally {
+            if (--$this->callsRunning === 0) {
+                $this->endClosedSessions();
+            }
+        }
+    }
+
+    /**
      * Wrap an operation in the configured retry policy + lazy reconnect.
      *
      * The "is this retryable?" decision is delegated to
@@ -2916,11 +2985,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * @param bool $connect whether a session has to be opened before the next attempt
      * @return T
      */
-    private function retry(
+    private function runAttempts(
         string $opName,
         \Closure $operation,
-        ?\Closure $mayRetry = null,
-        bool $connect = false,
+        ?\Closure $mayRetry,
+        bool $connect,
     ): mixed {
         $attempt = 0;
         while (true) {

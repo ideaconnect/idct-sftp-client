@@ -93,6 +93,20 @@ final class DeadSessionTest extends TestCase
 
     private const BYTES = 1 + 2 + 4 + 5 + 7;
 
+    /**
+     * Each transfer that takes a listener => event => what the file it
+     * writes holds when {@see transferWhole()} stops there, with chunks of
+     * 2 bytes. An empty list: there is no such file.
+     */
+    private const STOPPED_AT = [
+        'upload()' => ['started' => [], 'progress' => ['pa']],
+        'uploadStream()' => ['started' => [], 'progress' => ['pa']],
+        'resumeUpload()' => ['started' => ['pay'], 'progress' => ['paylo']],
+        'download()' => ['started' => [], 'progress' => ['pa']],
+        'downloadStream()' => ['started' => [''], 'progress' => ['pa']],
+        'resumeDownload()' => ['started' => ['pay'], 'progress' => ['paylo']],
+    ];
+
     private SftpFixture $fixture;
 
     /** @var Ssh2FunctionsInterface&MockObject */
@@ -103,6 +117,11 @@ final class DeadSessionTest extends TestCase
 
     /** Connects the client asked for, the refused ones too. */
     private int $connects = 0;
+
+    /** @var array<int, int> id of each session the client disconnected => how many streams were open then */
+    private array $ended = [];
+
+    private ?\Throwable $disconnectThrows = null;
 
     private bool $serverIsGone = false;
 
@@ -160,6 +179,10 @@ final class DeadSessionTest extends TestCase
         $this->ssh2->method('disconnect')->willReturnCallback(function (object $session): bool {
             if (isset($session->id)) {
                 FakeSftpStreamWrapper::$deadHandles[$session->id] = true;
+                $this->ended[$session->id] = FakeSftpStreamWrapper::$openStreams;
+            }
+            if ($this->disconnectThrows !== null) {
+                throw $this->disconnectThrows;
             }
 
             return true;
@@ -1004,8 +1027,8 @@ final class DeadSessionTest extends TestCase
 
         try {
             $client->upload($this->fixture->rootDir . '/from.txt', '/to.txt', $this->onFirst('progress', $close));
-            self::fail('expected TransferException');
-        } catch (TransferException) {
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
             self::assertSame([], $policy->asked);
             self::assertSame(1, $this->connects);
         }
@@ -1266,6 +1289,235 @@ final class DeadSessionTest extends TestCase
         }
         self::assertTrue($failed);
         self::assertFileDoesNotExist($this->fixture->rootDir . '/to.txt');
+    }
+
+    // ─── close() and connect() while a call runs (#97) ────────────────
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function transfersWithAListener(): iterable
+    {
+        foreach (self::STOPPED_AT as $call => $events) {
+            foreach (array_keys($events) as $event) {
+                yield $call . ' at ' . $event => [$call, $event];
+            }
+        }
+    }
+
+    #[DataProvider('transfersWithAListener')]
+    public function testACloseInAListenerStopsTheTransferAndEndsTheSessionAfterIt(string $call, string $event): void
+    {
+        $opened = 0;
+        FakeSftpStreamWrapper::$beforeCall = function (string $made) use (&$opened): void {
+            $opened += $made === 'open' ? 1 : 0;
+        };
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy)->setChunkSize(2);
+        $endedInside = null;
+        $close = function () use ($client, &$endedInside): void {
+            $client->close();
+            $endedInside = $this->ended;
+        };
+
+        try {
+            $this->transferWhole($client, $call, $this->onFirst($event, $close));
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Call connect() first', $e->getMessage());
+        }
+
+        self::assertSame([], $endedInside);
+        self::assertSame([1 => 0], $this->ended);
+        self::assertSame(self::STOPPED_AT[$call][$event], $this->written());
+        self::assertSame($event === 'started' ? 0 : 1, $opened);
+        self::assertSame([], $policy->asked);
+        self::assertSame(1, $this->connects);
+    }
+
+    /** With atomic uploads on, the rename would find the session gone anyway. */
+    public function testACloseAfterTheLastChunkStopsAnUploadThatHasNoRename(): void
+    {
+        $client = $this->client()->disableAtomicUploads();
+
+        try {
+            $this->transferWhole($client, 'upload()', $this->onFirst('progress', $client->close(...)));
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame(['payload'], $this->written());
+            self::assertSame([1 => 0], $this->ended);
+        }
+    }
+
+    /** A handler runs wherever the signal finds the call: here inside a read, without a listener. */
+    public function testACloseInASignalHandlerStopsTheTransferAndEndsTheSessionAfterIt(): void
+    {
+        $client = $this->client()->setChunkSize(2);
+        $endedInside = null;
+        FakeSftpStreamWrapper::$beforeCall = function (string $made) use ($client, &$endedInside): void {
+            if ($made === 'read') {
+                $client->close();
+                $endedInside ??= $this->ended;
+            }
+        };
+
+        try {
+            $this->transferWhole($client, 'download()');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame([], $endedInside);
+            self::assertSame([1 => 0], $this->ended);
+            self::assertSame(['pa'], $this->written());
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function callsWithAListener(): iterable
+    {
+        yield from self::transfersWithAListener();
+        foreach (['downloadDirectory()', 'uploadDirectory()'] as $call) {
+            foreach (['started', 'progress'] as $event) {
+                yield $call . ' at ' . $event => [$call, $event];
+            }
+        }
+    }
+
+    #[DataProvider('callsWithAListener')]
+    public function testACloseAndAConnectInOneListenerDoNotBreakTheTransfer(string $call, string $event): void
+    {
+        $client = $this->client(new NoRetryPolicy())->setChunkSize(2);
+        $endedInside = null;
+        $reopen = function () use ($client, &$endedInside): void {
+            $client->close()->connect('example.com');
+            $endedInside = $this->ended;
+        };
+
+        $this->transferWhole($client, $call, $this->onFirst($event, $reopen));
+
+        self::assertSame([], $endedInside);
+        self::assertSame([1 => 0], $this->ended);
+        self::assertSame(2, $this->sessions);
+        self::assertTrue($client->ping());
+    }
+
+    /** Each warning names the server its session was on, not the one the client is on by then. */
+    public function testEverySessionClosedInOneListenerIsEnded(): void
+    {
+        $this->disconnectThrows = new \RuntimeException('peer gone');
+        $client = $this->client();
+        $close = static function () use ($client): void {
+            $client->close()->connect('other.example.com', 2222)->close();
+        };
+
+        try {
+            $this->transferWhole($client, 'upload()', $this->onFirst('progress', $close));
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame([1 => 0, 2 => 0], $this->ended);
+        }
+        $scopes = [];
+        foreach (['debug' => 'SSH disconnect', 'warning' => 'SSH disconnect threw'] as $level => $message) {
+            foreach ($this->logger->at($level) as $record) {
+                if (str_starts_with($record['message'], $message)) {
+                    $context = $record['context'];
+                    $scopes[$level][] = [$context['host'], $context['port'], $context['correlation_id']];
+                }
+            }
+        }
+        self::assertSame(['example.com', 'other.example.com'], array_column($scopes['debug'], 0));
+        self::assertSame($scopes['debug'], $scopes['warning']);
+    }
+
+    public function testACloseAfterATransferInsideAListenerWaitsForTheOuterTransfer(): void
+    {
+        $this->fixture->writeRemote('/inner.txt', 'inner');
+        $client = $this->client();
+        $endedInside = null;
+        $close = function () use ($client, &$endedInside): void {
+            $client->download('/inner.txt', $this->fixture->rootDir . '/inner-copy.txt')->close();
+            $endedInside = $this->ended;
+        };
+
+        try {
+            $this->transferWhole($client, 'upload()', $this->onFirst('progress', $close));
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame([], $endedInside);
+            self::assertSame([1 => 0], $this->ended);
+        }
+    }
+
+    public function testACloseAfterACallThatFailedEndsTheSessionAtOnce(): void
+    {
+        $client = $this->client(new NoRetryPolicy());
+
+        try {
+            $client->download('/missing.txt', $this->local());
+            self::fail('expected TransferException');
+        } catch (TransferException) {
+            self::assertSame([], $this->ended);
+        }
+        $client->close();
+
+        self::assertSame([1 => 0], $this->ended);
+    }
+
+    public function testConnectEndsTheSessionItReplaces(): void
+    {
+        $client = $this->client();
+
+        $client->connect('example.com');
+
+        self::assertSame([1 => 0], $this->ended);
+        self::assertTrue($client->ping());
+    }
+
+    public function testAConnectThatFailsEndsTheSessionTheClientHad(): void
+    {
+        $client = $this->client(new NoRetryPolicy());
+        $this->serverIsGone = true;
+
+        try {
+            $client->connect('example.com');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertSame([1 => 0], $this->ended);
+        }
+    }
+
+    #[DataProvider('transfersWithAListener')]
+    public function testAConnectThatFailsInAListenerStopsTheTransfer(string $call, string $event): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy)->setChunkSize(2);
+        $endedInside = null;
+        $connect = function () use ($client, &$endedInside): void {
+            $this->serverIsGone = true;
+
+            try {
+                $client->connect('example.com');
+                self::fail('expected ConnectionException');
+            } catch (ConnectionException) {
+                $endedInside = $this->ended;
+            }
+            // It answers again, so a transfer that asked the policy would arrive.
+            $this->serverIsGone = false;
+        };
+
+        try {
+            $this->transferWhole($client, $call, $this->onFirst($event, $connect));
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Call connect() first', $e->getMessage());
+        }
+
+        self::assertSame([], $endedInside);
+        self::assertSame([1 => 0], $this->ended);
+        self::assertSame(self::STOPPED_AT[$call][$event], $this->written());
+        self::assertSame([1, 2, 3, 4, 5, 6], $policy->asked, 'only the connect() asks');
+        self::assertSame(1, $this->sessions);
     }
 
     public function testADropAtEveryAttemptUsesThePolicyUp(): void
@@ -2253,13 +2505,16 @@ final class DeadSessionTest extends TestCase
         });
     }
 
-    /** A listener that runs `$then` at the first `progress` or `completed` event of the call. */
+    /** A listener that runs `$then` at the first `started`, `progress` or `completed` event of the call. */
     private function onFirst(string $event, \Closure $then): ProgressListenerInterface
     {
         return new class ($event, $then) implements ProgressListenerInterface {
             public function __construct(private readonly string $event, private ?\Closure $then) {}
 
-            public function started(string $operation, ?int $totalBytes): void {}
+            public function started(string $operation, ?int $totalBytes): void
+            {
+                $this->run('started');
+            }
 
             public function progress(int $bytesDone): void
             {
@@ -2287,10 +2542,14 @@ final class DeadSessionTest extends TestCase
     /**
      * Runs a call of {@see retriedCalls()} and checks that all of it
      * arrived. The fake server shares its root with the local side, so one
-     * pair of paths serves both directions.
+     * pair of paths serves both directions. `walk()` and the two SCP calls
+     * take no listener.
      */
-    private function transferWhole(SftpClient $client, string $call): void
-    {
+    private function transferWhole(
+        SftpClient $client,
+        string $call,
+        ?ProgressListenerInterface $progress = null,
+    ): void {
         switch ($call) {
             case 'walk()':
                 $this->plantTree();
@@ -2299,12 +2558,12 @@ final class DeadSessionTest extends TestCase
                 return;
             case 'downloadDirectory()':
                 $this->plantTree();
-                $this->assertTreeArrived($client->downloadDirectory('/tree', $this->local()));
+                $this->assertTreeArrived($client->downloadDirectory('/tree', $this->local(), $progress));
 
                 return;
             case 'uploadDirectory()':
                 [$new, $existing] = $this->plantUpload();
-                $result = $client->uploadDirectory($this->source(), '/dst');
+                $result = $client->uploadDirectory($this->source(), '/dst', progress: $progress);
                 self::assertSame(3, $result->filesTransferred);
                 foreach ([$new, ...$existing] as $name) {
                     self::assertSame('LOCAL ' . $name, $this->fixture->readRemote('/dst/' . $name));
@@ -2328,16 +2587,27 @@ final class DeadSessionTest extends TestCase
         }
         [$from, $to] = [$this->fixture->rootDir . '/from.txt', $this->fixture->rootDir . '/to.txt'];
         match ($call) {
-            'upload()' => $client->upload($from, '/to.txt'),
-            'uploadStream()' => $client->uploadStream(fopen($from, 'rb'), '/to.txt'),
-            'resumeUpload()' => $client->resumeUpload($from, '/to.txt'),
+            'upload()' => $client->upload($from, '/to.txt', $progress),
+            'uploadStream()' => $client->uploadStream(fopen($from, 'rb'), '/to.txt', progress: $progress),
+            'resumeUpload()' => $client->resumeUpload($from, '/to.txt', progress: $progress),
             'scpUpload()' => $client->scpUpload($from, '/to.txt'),
-            'download()' => $client->download('/from.txt', $to),
-            'downloadStream()' => $client->downloadStream('/from.txt', fopen($to, 'wb')),
-            'resumeDownload()' => $client->resumeDownload('/from.txt', $to),
+            'download()' => $client->download('/from.txt', $to, $progress),
+            'downloadStream()' => $client->downloadStream('/from.txt', fopen($to, 'wb'), $progress),
+            'resumeDownload()' => $client->resumeDownload('/from.txt', $to, progress: $progress),
             'scpDownload()' => $client->scpDownload('/from.txt', $to),
         };
         self::assertSame('payload', $this->fixture->readRemote('/to.txt'));
+    }
+
+    /**
+     * @return list<string|false> what the files at the root hold that a transfer of /from.txt wrote, a partial too
+     */
+    private function written(): array
+    {
+        $names = scandir($this->fixture->rootDir);
+        self::assertNotFalse($names);
+
+        return array_map($this->fixture->readRemote(...), array_values(array_diff($names, ['.', '..', 'from.txt'])));
     }
 
     /** Leaves the client without a session: the server is gone until the policy gives up. */

@@ -38,6 +38,9 @@ final class FakeSftpStreamWrapper
      */
     public static array $deadHandles = [];
 
+    /** How many file streams are open: a session that ends under one crashes the real ext-ssh2. */
+    public static int $openStreams = 0;
+
     /**
      * Whether an open creates the missing parent directories of its path.
      * No server does: a test that must see a directory left uncreated sets
@@ -81,6 +84,7 @@ final class FakeSftpStreamWrapper
         self::$writeFailures = [];
         self::$fstatFailures = [];
         self::$deadHandles = [];
+        self::$openStreams = 0;
         self::$beforeCall = null;
         self::$createsParents = true;
     }
@@ -112,6 +116,9 @@ final class FakeSftpStreamWrapper
             $this->ensureParent($local);
         }
         $this->handle = @fopen($local, $mode);
+        if ($this->handle !== false) {
+            ++self::$openStreams;
+        }
         // The answer comes back over the same session: a drop at
         // `openAnswer` loses it after the file was created.
         if (self::fails('openAnswer', $path)) {
@@ -160,6 +167,7 @@ final class FakeSftpStreamWrapper
         if ($this->handle !== false) {
             fclose($this->handle);
             $this->handle = false;
+            --self::$openStreams;
         }
     }
 
