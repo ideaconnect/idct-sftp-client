@@ -6,6 +6,8 @@ namespace IDCT\Networking\Ssh\Tests;
 
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Auth\CredentialsInterface;
+use IDCT\Networking\Ssh\Auth\CredentialsLoaderInterface;
 use IDCT\Networking\Ssh\Checksum\RedownloadRemoteHasher;
 use IDCT\Networking\Ssh\Checksum\RemoteHasherInterface;
 use IDCT\Networking\Ssh\Directory\ConflictPolicy;
@@ -16,6 +18,7 @@ use IDCT\Networking\Ssh\Directory\RemoteEntry;
 use IDCT\Networking\Ssh\Directory\SymlinkPolicy;
 use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\AuthenticationException;
+use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
 use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
@@ -70,6 +73,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(SymlinkPolicy::class)]
 #[UsesClass(UploadResult::class)]
 #[UsesClass(AuthenticationException::class)]
+#[UsesClass(ConfigurationException::class)]
 #[UsesClass(ConnectionException::class)]
 #[UsesClass(HostKeyVerificationException::class)]
 #[UsesClass(RemoteFilesystemException::class)]
@@ -113,6 +117,9 @@ final class DeadSessionTest extends TestCase
 
     private bool $serverRejectsLogins = false;
 
+    /** @var list<string> `user@host:port` of every password login */
+    private array $logins = [];
+
     private bool $serverDeniesRootStat = false;
 
     /** @var array<string, true> remote paths a live server cannot stat */
@@ -131,7 +138,7 @@ final class DeadSessionTest extends TestCase
         // A server does not create the parents of a file it is asked to write.
         FakeSftpStreamWrapper::$createsParents = false;
         $this->ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
-        $this->ssh2->method('connect')->willReturnCallback(function (): object|false {
+        $this->ssh2->method('connect')->willReturnCallback(function (string $host, int $port): object|false {
             ++$this->connects;
             if ($this->refusals > 0) {
                 --$this->refusals;
@@ -139,9 +146,24 @@ final class DeadSessionTest extends TestCase
                 return false;
             }
 
-            return $this->serverIsGone || hrtime(true) < $this->backAt ? false : new \stdClass();
+            return $this->serverIsGone || hrtime(true) < $this->backAt
+                ? false
+                : (object) ['address' => $host . ':' . $port];
         });
-        $this->ssh2->method('authPassword')->willReturnCallback(fn(): bool => ! $this->serverRejectsLogins);
+        $this->ssh2->method('authPassword')->willReturnCallback(function (object $session, string $user): bool {
+            $this->logins[] = $user . '@' . $session->address;
+
+            return ! $this->serverRejectsLogins;
+        });
+        // A disconnect ends the streams of its session too. A test cannot
+        // see the real one: under an open stream ext-ssh2 crashes PHP.
+        $this->ssh2->method('disconnect')->willReturnCallback(function (object $session): bool {
+            if (isset($session->id)) {
+                FakeSftpStreamWrapper::$deadHandles[$session->id] = true;
+            }
+
+            return true;
+        });
         $this->ssh2->method('sftp')->willReturnCallback(function (object $session): object|false {
             if ($this->subsystemFailures > 0) {
                 --$this->subsystemFailures;
@@ -1105,6 +1127,145 @@ final class DeadSessionTest extends TestCase
         self::assertSame(2, $this->sessions);
         self::assertSame($refusals + 2, $this->connects);
         self::assertSame($asked, $policy->asked);
+    }
+
+    /**
+     * @return iterable<string, array{string, bool, bool, class-string<SshException>}>
+     */
+    public static function connectsThatFail(): iterable
+    {
+        yield 'another server is away, the session is alive'
+            => ['other.example.com', false, false, ConnectionException::class];
+        yield 'the same server is away, the session is alive'
+            => ['example.com', false, false, ConnectionException::class];
+        yield 'the same server is away, the session dropped'
+            => ['example.com', true, false, ConnectionException::class];
+        yield 'another server rejects the login, the session is alive'
+            => ['other.example.com', false, true, AuthenticationException::class];
+    }
+
+    /** @param class-string<SshException> $exception */
+    #[DataProvider('connectsThatFail')]
+    public function testAConnectThatFailedLeavesNoSession(
+        string $host,
+        bool $dead,
+        bool $rejected,
+        string $exception,
+    ): void {
+        $this->fixture->writeRemote('/from.txt', 'payload');
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        if ($dead) {
+            $this->dropSession();
+        }
+        $this->serverIsGone = ! $rejected;
+        $this->serverRejectsLogins = $rejected;
+
+        try {
+            $client->connect($host);
+            self::fail('expected ' . $exception);
+        } catch (SshException $e) {
+            self::assertInstanceOf($exception, $e);
+        }
+        // Every server answers again, so a client that kept the old session
+        // or that reconnects would send the file.
+        $this->serverIsGone = false;
+        $this->serverRejectsLogins = false;
+        $policy->asked = [];
+        $connects = $this->connects;
+
+        try {
+            $client->upload($this->fixture->rootDir . '/from.txt', '/to.txt');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Call connect() first', $e->getMessage());
+        }
+        self::assertSame([], $policy->asked);
+        self::assertSame($connects, $this->connects);
+        self::assertFileDoesNotExist($this->fixture->rootDir . '/to.txt');
+    }
+
+    /**
+     * @return iterable<string, array{string, ?string, class-string<\Exception>}>
+     */
+    public static function connectsThatAreRefused(): iterable
+    {
+        yield 'a malformed pin' => ['other.example.com', 'not-a-pin', ConfigurationException::class];
+        yield 'a credentials loader that throws' => ['unknown.example.com', null, \DomainException::class];
+    }
+
+    /** @param class-string<\Exception> $exception */
+    #[DataProvider('connectsThatAreRefused')]
+    public function testARefusedConnectLeavesTheClientAsItWas(string $host, ?string $pin, string $exception): void
+    {
+        $this->fixture->writeRemote('/from.txt', 'payload');
+        $this->ssh2->method('fingerprintFlags')->willReturn(1);
+        $client = new SftpClient(false, $this->ssh2, $this->countingPolicy());
+        $client->setLogger($this->logger);
+        $client->setCredentialsLoader(new class implements CredentialsLoaderInterface {
+            public function load(string $host): CredentialsInterface
+            {
+                if ($host === 'unknown.example.com') {
+                    throw new \DomainException('No credentials for ' . $host . '.');
+                }
+
+                return Credentials::withPassword('user-of-' . $host, 'secret');
+            }
+        });
+        $client->connect('example.com');
+
+        try {
+            $client->connect($host, 2222, expectedFingerprint: $pin, fingerprintAlgorithm: FingerprintAlgorithm::Sha1);
+            self::fail('expected ' . $exception);
+        } catch (ConfigurationException | \DomainException $e) {
+            self::assertInstanceOf($exception, $e);
+        }
+        $this->dropSession();
+        $client->upload($this->fixture->rootDir . '/from.txt', '/to.txt');
+
+        self::assertSame(array_fill(0, 2, 'user-of-example.com@example.com:22'), $this->logins);
+        $hosts = array_map(static fn(array $r): mixed => $r['context']['host'] ?? null, $this->logger->records);
+        self::assertSame(['example.com'], array_values(array_unique($hosts)));
+        self::assertSame('payload', $this->fixture->readRemote('/to.txt'));
+    }
+
+    public function testAListenerThatConnectsAgainInTheMiddleOfACopyDoesNotBreakTheUpload(): void
+    {
+        $this->fixture->writeRemote('/from.txt', 'payload');
+        $client = $this->client(new NoRetryPolicy())->setChunkSize(4);
+        $connect = function () use ($client): void {
+            $client->connect('example.com');
+        };
+
+        $client->upload($this->fixture->rootDir . '/from.txt', '/to.txt', $this->onFirst('progress', $connect));
+
+        self::assertSame(2, $this->sessions);
+        self::assertSame('payload', $this->fixture->readRemote('/to.txt'));
+    }
+
+    public function testAListenersConnectThatFailsEndsTheUploadWithoutASession(): void
+    {
+        $this->fixture->writeRemote('/from.txt', 'payload');
+        $client = $this->client(new NoRetryPolicy())->setChunkSize(4);
+        $failed = false;
+        $connect = function () use ($client, &$failed): void {
+            $this->serverIsGone = true;
+
+            try {
+                $client->connect('example.com');
+            } catch (ConnectionException) {
+                $failed = true;
+            }
+        };
+
+        try {
+            $client->upload($this->fixture->rootDir . '/from.txt', '/to.txt', $this->onFirst('progress', $connect));
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Call connect() first', $e->getMessage());
+        }
+        self::assertTrue($failed);
+        self::assertFileDoesNotExist($this->fixture->rootDir . '/to.txt');
     }
 
     public function testADropAtEveryAttemptUsesThePolicyUp(): void

@@ -163,6 +163,11 @@ $client->setCredentialsLoader($myVaultLoader);     // fires on every connect()
 // Mutually exclusive with setCredentials().
 ```
 
+One client can serve several hosts, one after the other: `connect()`
+replaces the session the client had. When it fails, the client has no
+session, and a transfer throws `ConnectionException` instead of reaching
+the previous host.
+
 For after-the-fact rate-limiting on auth failures:
 
 ```php
