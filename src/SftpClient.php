@@ -2781,7 +2781,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             $uri = $this->remoteStreamUri($sftp, $path);
         } catch (ConnectionException) {
             // The login directory could not be resolved for a relative
-            // path; this method reports that as "not there", never raises.
+            // path; this method reports that as "not there".
             return false;
         }
         clearstatcache(true, $uri);

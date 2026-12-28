@@ -1126,6 +1126,14 @@ final class SftpClientTest extends TestCase
         self::assertFalse($client->fileExists('/nope'));
     }
 
+    public function testFileExistsThrowsWithoutASession(): void
+    {
+        $client = new SftpClient(false, $this->ssh2);
+        $this->expectException(ConnectionException::class);
+        $this->expectExceptionMessage('Call connect() first');
+        $client->fileExists('/data/x');
+    }
+
     // ─── path validation (P2 wiring) ───────────────────────────────────
     //
     // PathValidator has its own exhaustive tests; this block only verifies
@@ -1173,6 +1181,14 @@ final class SftpClientTest extends TestCase
         $this->expectException(InvalidPathException::class);
         $this->expectExceptionMessage('control character');
         $client->makeDirectory("/dir\x07bad");
+    }
+
+    public function testFileExistsRejectsCrlfWithoutASession(): void
+    {
+        $client = new SftpClient(false, $this->ssh2);
+        $this->expectException(InvalidPathException::class);
+        $this->expectExceptionMessage('CR or LF');
+        $client->fileExists("/data/a\nb");
     }
 
     public function testUploadAbsolutePathBypassesPrefix(): void
