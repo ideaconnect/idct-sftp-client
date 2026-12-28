@@ -2459,7 +2459,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * Never retried: a session that drops ends the call.
      *
      * @throws RemoteFilesystemException
-     * @throws ConnectionException the session dropped while an entry was listed or classified
+     * @throws ConnectionException the session dropped while an entry was listed or classified, or a
+     *     signal handler closed the client, also when it connected again
      */
     public function removeDirectoryTree(string $remoteDir): self
     {
