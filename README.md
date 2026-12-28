@@ -514,6 +514,12 @@ The terminator covers the whole operation, so atomic-rename failures fire
 `failed()` not a stray `completed()`. SCP transfers do NOT emit events —
 ext-ssh2 doesn't expose libssh2's per-chunk callbacks for `scp_send` / `scp_recv`.
 
+To stop a transfer, throw an exception of your own from the listener. The
+session stays open, and the `.partial-` file of an upload is deleted. Do not
+throw a `ConnectionException`: it would be retried. `close()` in a listener
+stops the transfer too, with a `ConnectionException` before the next chunk,
+but it leaves the `.partial-` file on the server.
+
 Granularity is bounded by `chunkSize` (default 1 MiB). For finer-grained
 bars, tune it:
 

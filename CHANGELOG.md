@@ -532,6 +532,30 @@
     SHA-256 pin with an ext-ssh2 older than 1.6.1, a credentials loader
     that throws) leaves the client on its server.
 
+* `close()` in a progress listener no longer crashes PHP (#97). With
+  ext-ssh2 before 1.6.0 it ended the process, because the session was
+  disconnected under the transfer's open stream. The transfer now stops
+  before its next chunk and throws `ConnectionException` ("Call connect()
+  first"), and the session ends when the transfer is over. A `close()` in
+  a signal handler while a transfer runs does the same.
+  - Who sees a change: callers with ext-ssh2 1.6.0 or later, where this
+    did not crash. A `close()` in the middle of a copy gave them a
+    `TransferException`; it is a `ConnectionException` now. After a
+    `close()` and a `connect()` in one listener the transfer goes on
+    instead of failing. With atomic uploads off, a `close()` after the
+    last chunk let the upload return; it throws now.
+  - A `connect()` in a listener that fails stops the transfer in the same
+    way, since the client has no session then (#94 above). 1.0.2 finished
+    the transfer on the old session. After a `connect()` that works the
+    transfer goes on, as before.
+  - An upload stopped in the middle of the copy leaves its `.partial-`
+    file on the server. Throw from the listener instead, and the client
+    deletes it.
+  - `connect()` on a connected client ends the session it replaces. With
+    ext-ssh2 before 1.6.0 that session stayed on the server until the PHP
+    process ended, if the client had listed a directory or called
+    `fileExists()` before.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`

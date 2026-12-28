@@ -26,6 +26,11 @@ namespace IDCT\Networking\Ssh\Progress;
  * Implementations should treat `failed()` as the cleanup signal regardless of
  * whether the failure was thrown by this listener itself.
  *
+ * To stop a transfer, throw an exception of your own from `started()` or
+ * `progress()`: the session stays open and the `.partial-` file of an upload
+ * is deleted. A `ConnectionException` would be retried. `SftpClient::close()`
+ * stops the transfer too, but leaves the `.partial-` file on the server.
+ *
  * @phpstan-type Operation 'upload'|'download'|'resumeUpload'|'resumeDownload'|'uploadStream'|'downloadStream'
  */
 interface ProgressListenerInterface
