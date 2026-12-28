@@ -2466,7 +2466,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         return $this->running(fn(): self => $this->doRemoveDirectoryTree($remoteDir));
     }
 
-    /** The body of {@see removeDirectoryTree()}. */
+    /** The body of {@see removeDirectoryTree()}, all of it on the session the call began with. */
     private function doRemoveDirectoryTree(string $remoteDir): self
     {
         PathValidator::validateRemotePath($remoteDir);
@@ -2476,7 +2476,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $sftp = $this->requireSftp();
 
         $this->log('debug', 'SFTP remove directory tree start', ['remote' => $remoteDir]);
-        $this->removeTreeRecurse($remoteDir);
+        $this->removeTreeRecurse($sftp, $remoteDir);
 
         if (! $this->ssh2->sftpRmdir($sftp, $remoteDir)) {
             throw new RemoteFilesystemException(
@@ -2601,16 +2601,26 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * Walks each entry, unlinks files + symlinks, rmdir's empty
      * subdirectories. Does NOT remove `$remoteDir` itself — caller does
      * that as the last step so the root error message is unambiguous.
+     *
+     * @param resource $sftp the session the call began with; every delete goes over it
+     *
+     * @throws ConnectionException the client is on another session by now, or on none
      */
-    private function removeTreeRecurse(string $remoteDir): void
+    private function removeTreeRecurse(mixed $sftp, string $remoteDir): void
     {
-        $sftp = $this->requireSftp();
-
         foreach ($this->getFileList($remoteDir) as $name) {
             $path = $remoteDir . '/' . $name;
             $type = $this->entryType($path);
+            // The listing and the type come from the session the client has
+            // now. A signal handler can have connected it to another server
+            // meanwhile, and what is there says nothing about this tree.
+            if ($this->requireSftp() !== $sftp) {
+                throw new ConnectionException(
+                    'removeDirectoryTree(): the client connected again meanwhile; the rest of the tree is still there.',
+                );
+            }
             if ($type === EntryType::Directory) {
-                $this->removeTreeRecurse($path);
+                $this->removeTreeRecurse($sftp, $path);
                 if (! $this->ssh2->sftpRmdir($sftp, $path)) {
                     throw new RemoteFilesystemException(
                         'removeDirectoryTree(): unable to remove remote directory ' . $path,

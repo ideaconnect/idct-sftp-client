@@ -1453,6 +1453,72 @@ final class DeadSessionTest extends TestCase
     }
 
     /**
+     * @return iterable<string, array{string, int, bool, list<string>}> the request and its number, whether the
+     *         handler connects again, and what is left on the server
+     */
+    public static function requestsOfATreeRemoval(): iterable
+    {
+        $tree = [
+            '/tree',
+            '/tree/a.txt',
+            '/tree/b.txt',
+            '/tree/nested',
+            '/tree/nested/d.txt',
+            '/tree/nested/deep',
+            '/tree/nested/deep/e.txt',
+            '/tree/z.txt',
+        ];
+        $withoutFirst = array_values(array_diff($tree, ['/tree/a.txt']));
+        $fromNested = array_values(array_diff($withoutFirst, ['/tree/b.txt']));
+        foreach (['close()' => false, 'close() and connect()' => true] as $handler => $reconnects) {
+            yield $handler . ' in the first listing' => ['readdir', 4, $reconnects, $tree];
+            yield $handler . ' at the type of the first file' => ['lstat', 1, $reconnects, $tree];
+            yield $handler . ' at the first delete' => ['sftpUnlink', 1, $reconnects, $withoutFirst];
+            yield $handler . ' at the type of a directory' => ['lstat', 3, $reconnects, $fromNested];
+            yield $handler . ' in the listing of a subdirectory' => ['readdir', 9, $reconnects, $fromNested];
+            yield $handler . ' at the first rmdir' => ['sftpRmdir', 1, $reconnects, ['/tree', '/tree/z.txt']];
+            yield $handler . ' at the last request' => ['sftpRmdir', 3, $reconnects, []];
+        }
+    }
+
+    /**
+     * After a connect() as well: the client can be on another server then,
+     * and the same paths there are not the caller's to lose.
+     *
+     * @param list<string> $left
+     */
+    #[DataProvider('requestsOfATreeRemoval')]
+    public function testACloseInASignalHandlerStopsATreeRemoval(
+        string $request,
+        int $nth,
+        bool $reconnects,
+        array $left,
+    ): void {
+        $this->plantTree();
+        $client = $this->client();
+        $signal = $this->signalAt($request, $nth, static function () use ($client, $reconnects): void {
+            $client->close();
+            if ($reconnects) {
+                $client->connect('other.example.com');
+            }
+        });
+
+        try {
+            $client->removeDirectoryTree('/tree');
+            $stopped = false;
+        } catch (ConnectionException) {
+            $stopped = true;
+        }
+
+        self::assertSame($left !== [], $stopped);
+        self::assertSame($left, $this->remotePaths());
+        self::assertSame([], array_diff($signal->deletedOver, ['1']));
+        self::assertSame([], $signal->endedInside);
+        self::assertSame([1 => 0], $this->ended);
+        self::assertSame($reconnects, $client->ping());
+    }
+
+    /**
      * @return iterable<string, array{string, string}>
      */
     public static function callsWithAListener(): iterable
