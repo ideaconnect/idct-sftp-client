@@ -1477,6 +1477,8 @@ final class DeadSessionTest extends TestCase
             yield $handler . ' at the type of a directory' => ['lstat', 3, $reconnects, $fromNested];
             yield $handler . ' in the listing of a subdirectory' => ['readdir', 9, $reconnects, $fromNested];
             yield $handler . ' at the first rmdir' => ['sftpRmdir', 1, $reconnects, ['/tree', '/tree/z.txt']];
+            // No entry is left to read: only the root is still to go.
+            yield $handler . ' at the last file' => ['sftpUnlink', 5, $reconnects, []];
             yield $handler . ' at the last request' => ['sftpRmdir', 3, $reconnects, []];
         }
     }
