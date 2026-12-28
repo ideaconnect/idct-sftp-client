@@ -651,6 +651,15 @@
   `$remoteDir` given to `downloadDirectory()` or `walk()`, so a
   relative one gives relative paths, and the docblocks now say so
   (#74).
+* The docblock of `fileExists()` said that the method never raises. It
+  throws `ConnectionException` on a client without a session and
+  `InvalidPathException` for a path that `PathValidator` refuses, as
+  1.0.2 did, and the docblock now says so. Since #94 above, a client
+  whose `connect()` to a server failed has no session either. The
+  docblock also names what `false` can mean besides "nothing there": a
+  link whose target is missing, a path the server does not let the user
+  look at, a dropped session, a login directory the server did not
+  report (#99).
 
 ## 1.0.2 — 2026-10-23
 

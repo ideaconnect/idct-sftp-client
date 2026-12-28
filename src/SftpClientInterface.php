@@ -17,6 +17,7 @@ use IDCT\Networking\Ssh\Exception\AuthenticationException;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
 use IDCT\Networking\Ssh\Exception\HostKeyVerificationException;
+use IDCT\Networking\Ssh\Exception\InvalidPathException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\SshException;
 use IDCT\Networking\Ssh\Exception\TransferException;
@@ -519,9 +520,18 @@ interface SftpClientInterface
     /**
      * Whether `$path` exists on the remote. Bypasses PHP's stat cache
      * (calls `clearstatcache(true, $uri)` first) so two consecutive
-     * checks always see fresh remote state. Returns `false` on any
-     * underlying failure rather than throwing — by contract this
-     * method never raises.
+     * checks always see fresh remote state.
+     *
+     * `false` does not prove that nothing is there. It is also the answer
+     * for a link whose target is missing, for a path the server does not
+     * let this user look at, for a session that dropped ({@see ping()}
+     * returns `false` then too), and for a relative path when the server
+     * did not report the login directory.
+     *
+     * @throws ConnectionException the client has no session: it never connected, it was closed, or
+     *     it lost the session in a {@see connect()} or a reconnect that failed
+     * @throws InvalidPathException the client refuses to send the path (an empty one, a control
+     *     character, a `.` or `..` component, more than 4096 bytes)
      */
     public function fileExists(string $path): bool;
 
