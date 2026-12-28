@@ -539,10 +539,10 @@
   first"), and the session ends when the transfer is over. A `close()` in
   a signal handler while a transfer runs does the same.
   - Who sees a change: callers with ext-ssh2 1.6.0 or later, where this
-    did not crash. A `close()` in the middle of a copy gave them a
-    `TransferException`; it is a `ConnectionException` now. After a
-    `close()` and a `connect()` in one listener the transfer goes on
-    instead of failing. With atomic uploads off, a `close()` after the
+    did not crash. A `close()` in `started()` or in the middle of a copy
+    gave them a `TransferException`; it is a `ConnectionException` now.
+    After a `close()` and a `connect()` in one listener the transfer goes
+    on instead of failing. With atomic uploads off, a `close()` after the
     last chunk let the upload return; it throws now.
   - A `connect()` in a listener that fails stops the transfer in the same
     way, since the client has no session then (#94 above). 1.0.2 finished
@@ -555,6 +555,23 @@
     ext-ssh2 before 1.6.0 that session stayed on the server until the PHP
     process ended, if the client had listed a directory or called
     `fileExists()` before.
+
+* `close()` in a signal handler no longer crashes PHP in the calls that
+  are not transfers (#102): `getFileList()`, `removeDirectoryTree()`,
+  `remove()`, `rename()`, `fileExists()`, `stat()`, `makeDirectory()`,
+  `removeDirectory()` and `ping()`. With ext-ssh2 before 1.6.0 a SIGTERM
+  handler that closed the client while one of them ran could end the
+  process. `getFileList()` and `removeDirectoryTree()` now stop and throw
+  `ConnectionException`, unless nothing was left to read. The other calls
+  finish once their first request is out. The session ends after the call.
+  - Who sees a change: callers with ext-ssh2 1.6.0 or later, where this
+    did not crash. `remove()` and `rename()` could throw
+    `RemoteFilesystemException` and leave the file as it was; they finish
+    now. `getFileList()` could return only some of the names or none, and
+    `removeDirectoryTree()` threw `RemoteFilesystemException`.
+  - `removeDirectoryTree()` also stops when the handler connects again.
+    It used to go on over the new session, and when that was on another
+    server it could delete files under the same path there.
 
 ### Testing & CI
 

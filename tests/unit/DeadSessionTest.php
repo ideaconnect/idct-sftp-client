@@ -118,7 +118,7 @@ final class DeadSessionTest extends TestCase
     /** Connects the client asked for, the refused ones too. */
     private int $connects = 0;
 
-    /** @var array<int, int> id of each session the client disconnected => how many streams were open then */
+    /** @var array<int, int> id of each session the client disconnected => how many files and directories were open then */
     private array $ended = [];
 
     private ?\Throwable $disconnectThrows = null;
@@ -1291,7 +1291,7 @@ final class DeadSessionTest extends TestCase
         self::assertFileDoesNotExist($this->fixture->rootDir . '/to.txt');
     }
 
-    // ─── close() and connect() while a call runs (#97) ────────────────
+    // ─── close() and connect() while a call runs (#97, #102) ──────────
 
     /**
      * @return iterable<string, array{string, string}>
@@ -1369,6 +1369,177 @@ final class DeadSessionTest extends TestCase
             self::assertSame([1 => 0], $this->ended);
             self::assertSame(['pa'], $this->written());
         }
+    }
+
+    /**
+     * The calls that are no transfer, and every kind of request each one
+     * makes. The handler runs right before that request, which is also right
+     * after the one before it.
+     *
+     * @return iterable<string, array{string, string, int, mixed}> the call, the request and its number, and what
+     *         the call returns: null for the client itself, a class for what it throws
+     */
+    public static function requestsOfTheOtherCalls(): iterable
+    {
+        $stopped = ConnectionException::class;
+        yield 'getFileList() at its stat' => ['getFileList()', 'stat', 1, $stopped];
+        yield 'getFileList() at opendir()' => ['getFileList()', 'opendir', 1, $stopped];
+        yield 'getFileList() at a name' => ['getFileList()', 'readdir', 4, $stopped];
+        yield 'getFileList() at its last request' => ['getFileList()', 'sftpStat', 1, ['a.txt', 'b.txt', 'nested', 'z.txt']];
+        yield 'getFileList() of a relative path, at REALPATH' => ['getFileList(), relative', 'sftpRealpath', 1, $stopped];
+        yield 'walk() at a name' => ['walk()', 'readdir', 4, $stopped];
+        yield 'remove() at its stat' => ['remove()', 'sftpStat', 1, null];
+        yield 'remove() at the delete' => ['remove()', 'sftpUnlink', 1, null];
+        yield 'remove() of a missing file' => ['remove(), missing', 'sftpStat', 1, RemoteFilesystemException::class];
+        yield 'rename() at its stat' => ['rename()', 'sftpStat', 1, null];
+        yield 'rename() at the rename' => ['rename()', 'sftpRename', 1, null];
+        yield 'fileExists()' => ['fileExists()', 'stat', 1, true];
+        yield 'fileExists() of a relative path, at REALPATH' => ['fileExists(), relative', 'sftpRealpath', 1, true];
+        yield 'fileExists() of a relative path, at its stat' => ['fileExists(), relative', 'stat', 1, true];
+        yield 'stat()' => ['stat()', 'sftpStat', 1, 1];
+        yield 'makeDirectory()' => ['makeDirectory()', 'sftpMkdir', 1, null];
+        yield 'removeDirectory()' => ['removeDirectory()', 'sftpRmdir', 1, null];
+        yield 'ping()' => ['ping()', 'sftpStat', 1, true];
+    }
+
+    #[DataProvider('requestsOfTheOtherCalls')]
+    public function testACloseInASignalHandlerEndsTheSessionAfterTheCall(
+        string $call,
+        string $request,
+        int $nth,
+        mixed $expected,
+    ): void {
+        $this->plantTree();
+        mkdir($this->fixture->rootDir . '/empty');
+        $before = $this->remotePaths();
+        $client = $this->client();
+        $signal = $this->signalAt($request, $nth, $client->close(...));
+
+        try {
+            $result = match ($call) {
+                'getFileList()' => $client->getFileList('/tree'),
+                'getFileList(), relative' => $client->getFileList('tree'),
+                'walk()' => $this->entries($client->walk('/tree')),
+                'remove()' => $client->remove('/tree/a.txt'),
+                'remove(), missing' => $client->remove('/missing'),
+                'rename()' => $client->rename('/tree/a.txt', '/tree/new.txt'),
+                'fileExists()' => $client->fileExists('/tree/a.txt'),
+                'fileExists(), relative' => $client->fileExists('tree/a.txt'),
+                'stat()' => $client->stat('/tree/a.txt')['size'],
+                'makeDirectory()' => $client->makeDirectory('/made'),
+                'removeDirectory()' => $client->removeDirectory('/empty'),
+                'ping()' => $client->ping(),
+            };
+        } catch (ConnectionException|RemoteFilesystemException $e) {
+            $result = $e::class;
+        }
+
+        self::assertSame($expected ?? $client, $result);
+        self::assertSame([], $signal->endedInside);
+        self::assertSame([1 => 0], $this->ended);
+        self::assertLessThan(2, $signal->namesAfter, 'the listing reads on after the close()');
+        self::assertSame(1, $this->connects);
+        self::assertFalse($client->ping());
+        $after = $this->remotePaths();
+        [$gone, $new] = match ($call) {
+            'remove()' => [['/tree/a.txt'], []],
+            'rename()' => [['/tree/a.txt'], ['/tree/new.txt']],
+            'makeDirectory()' => [[], ['/made']],
+            'removeDirectory()' => [['/empty'], []],
+            default => [[], []],
+        };
+        self::assertSame($gone, array_values(array_diff($before, $after)));
+        self::assertSame($new, array_values(array_diff($after, $before)));
+    }
+
+    /**
+     * @return iterable<string, array{string, int, bool, list<string>}> the request and its number, whether the
+     *         handler connects again, and what is left on the server
+     */
+    public static function requestsOfATreeRemoval(): iterable
+    {
+        $tree = [
+            '/tree',
+            '/tree/a.txt',
+            '/tree/b.txt',
+            '/tree/nested',
+            '/tree/nested/d.txt',
+            '/tree/nested/deep',
+            '/tree/nested/deep/e.txt',
+            '/tree/z.txt',
+        ];
+        $withoutFirst = array_values(array_diff($tree, ['/tree/a.txt']));
+        $fromNested = array_values(array_diff($withoutFirst, ['/tree/b.txt']));
+        foreach (['close()' => false, 'close() and connect()' => true] as $handler => $reconnects) {
+            yield $handler . ' in the first listing' => ['readdir', 4, $reconnects, $tree];
+            yield $handler . ' at the type of the first file' => ['lstat', 1, $reconnects, $tree];
+            yield $handler . ' at the first delete' => ['sftpUnlink', 1, $reconnects, $withoutFirst];
+            yield $handler . ' at the type of a directory' => ['lstat', 3, $reconnects, $fromNested];
+            yield $handler . ' in the listing of a subdirectory' => ['readdir', 9, $reconnects, $fromNested];
+            yield $handler . ' at the first rmdir' => ['sftpRmdir', 1, $reconnects, ['/tree', '/tree/z.txt']];
+            // No entry is left to read: only the root is still to go.
+            yield $handler . ' at the last file' => ['sftpUnlink', 5, $reconnects, []];
+            yield $handler . ' at the last request' => ['sftpRmdir', 3, $reconnects, []];
+        }
+    }
+
+    /**
+     * After a connect() as well: the client can be on another server then,
+     * and the same paths there are not the caller's to lose.
+     *
+     * @param list<string> $left
+     */
+    #[DataProvider('requestsOfATreeRemoval')]
+    public function testACloseInASignalHandlerStopsATreeRemoval(
+        string $request,
+        int $nth,
+        bool $reconnects,
+        array $left,
+    ): void {
+        $this->plantTree();
+        $client = $this->client();
+        $signal = $this->signalAt($request, $nth, static function () use ($client, $reconnects): void {
+            $client->close();
+            if ($reconnects) {
+                $client->connect('other.example.com');
+            }
+        });
+
+        try {
+            $client->removeDirectoryTree('/tree');
+            $stopped = false;
+        } catch (ConnectionException) {
+            $stopped = true;
+        }
+
+        self::assertSame($left !== [], $stopped);
+        self::assertSame($left, $this->remotePaths());
+        self::assertSame([], array_diff($signal->deletedOver, ['1']));
+        self::assertSame([], $signal->endedInside);
+        self::assertSame([1 => 0], $this->ended);
+        self::assertSame($reconnects, $client->ping());
+    }
+
+    /** Another server can have another login directory. */
+    public function testAConnectInASignalHandlerDoesNotKeepTheLoginDirectoryOfTheOldSession(): void
+    {
+        $this->plantTree();
+        $client = $this->client();
+        $askedOver = [];
+        FakeSftpStreamWrapper::$beforeCall = static function (string $made, string $uri) use ($client, &$askedOver): void {
+            if ($made === 'sftpRealpath') {
+                $askedOver[] = (string) parse_url($uri, PHP_URL_HOST);
+                if (\count($askedOver) === 1) {
+                    $client->close()->connect('other.example.com');
+                }
+            }
+        };
+
+        self::assertTrue($client->fileExists('tree/a.txt'));
+        self::assertSame(['1'], $askedOver);
+        self::assertTrue($client->fileExists('tree/a.txt'));
+        self::assertTrue($client->fileExists('tree/b.txt'));
+        self::assertSame(['1', '2'], $askedOver);
     }
 
     /**
@@ -2322,6 +2493,42 @@ final class DeadSessionTest extends TestCase
         };
     }
 
+    /**
+     * Runs `$handler` right before the `$nth` `$call`. PHP runs a signal
+     * handler between two steps of the client, so this is where one lands
+     * whose signal came during the request before.
+     *
+     * @return object{endedInside: array<int, int>|null, namesAfter: int, deletedOver: list<string>}
+     */
+    private function signalAt(string $call, int $nth, \Closure $handler): object
+    {
+        $signal = new class {
+            /** @var array<int, int>|null {@see DeadSessionTest::$ended} when the handler was done */
+            public ?array $endedInside = null;
+
+            /** How many names were asked for after the handler. */
+            public int $namesAfter = 0;
+
+            /** @var list<string> the id of the session each delete went over */
+            public array $deletedOver = [];
+        };
+        $seen = 0;
+        FakeSftpStreamWrapper::$beforeCall = function (string $made, string $uri) use ($call, $nth, $handler, $signal, &$seen): void {
+            if ($made === 'readdir' && $signal->endedInside !== null) {
+                ++$signal->namesAfter;
+            }
+            if ($made === 'sftpUnlink' || $made === 'sftpRmdir') {
+                $signal->deletedOver[] = (string) parse_url($uri, PHP_URL_HOST);
+            }
+            if ($made === $call && ++$seen === $nth) {
+                $handler();
+                $signal->endedInside = $this->ended;
+            }
+        };
+
+        return $signal;
+    }
+
     /** For a partial whose name is random: {@see dropAt()} needs the path. */
     private function dropAtTheFirstRename(): void
     {
@@ -2688,6 +2895,24 @@ final class DeadSessionTest extends TestCase
         foreach (self::FILES as $path => $contents) {
             $this->fixture->writeRemote('/tree/' . $path, $contents);
         }
+    }
+
+    /**
+     * @return list<string> every file and directory on the server, sorted
+     */
+    private function remotePaths(): array
+    {
+        $paths = [];
+        $entries = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($this->fixture->rootDir, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::SELF_FIRST,
+        );
+        foreach ($entries as $entry) {
+            $paths[] = substr($entry->getPathname(), \strlen($this->fixture->rootDir));
+        }
+        sort($paths);
+
+        return $paths;
     }
 
     private function local(): string

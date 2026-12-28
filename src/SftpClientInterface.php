@@ -252,6 +252,15 @@ interface SftpClientInterface
      * after it. An upload stopped in the middle of the copy leaves its
      * `.partial-` file on the server. Throwing from the listener does not
      * (see {@see ProgressListenerInterface}).
+     *
+     * A signal handler can also call close() while another call runs.
+     * {@see getFileList()}, {@see walk()} and {@see removeDirectoryTree()}
+     * then stop and throw {@see ConnectionException}, unless nothing was
+     * left to read. removeDirectoryTree() leaves the rest of the tree
+     * there, and stops even when the handler connects again. remove(),
+     * rename(), fileExists(), stat(), makeDirectory(), removeDirectory() and
+     * ping() finish once their first request is out. The session ends after
+     * the call.
      */
     public function close(): self;
 
@@ -508,8 +517,8 @@ interface SftpClientInterface
      *
      * @return list<string>
      * @throws RemoteFilesystemException the directory does not exist or cannot be read
-     * @throws ConnectionException the session dropped, or the server did not report the login
-     *     directory a relative path needs
+     * @throws ConnectionException the session dropped, a signal handler closed the client, or the
+     *     server did not report the login directory a relative path needs
      */
     public function getFileList(string $remotePath, bool $includeDotEntries = false): array;
 
@@ -643,7 +652,8 @@ interface SftpClientInterface
      *
      * @throws ConfigurationException invalid remote path, `/` included
      * @throws RemoteFilesystemException unlink or rmdir refused
-     * @throws ConnectionException the session dropped while an entry was listed or classified
+     * @throws ConnectionException the session dropped while an entry was listed or classified, or a
+     *     signal handler closed the client, also when it connected again
      */
     public function removeDirectoryTree(string $remoteDir): self;
 
