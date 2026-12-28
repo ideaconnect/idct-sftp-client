@@ -36,6 +36,9 @@ final class StreamCopier
      * @param int<1, max> $chunkSize Bytes per `fread` / `fwrite`. Pass
      *        the client's configured chunk size; 0/negative values would
      *        either spin or error and are excluded by the type bound.
+     * @param (\Closure(): mixed)|null $beforeRead Runs before each read, the
+     *        one that meets the end of `$from` too. It stops the copy by
+     *        throwing.
      * @return int<0, max> total bytes copied
      *
      * @throws TransferException on any fread/fwrite failure (with the
@@ -47,9 +50,13 @@ final class StreamCopier
         int $chunkSize,
         ?ProgressListenerInterface $progress,
         string $failureMessage,
+        ?\Closure $beforeRead = null,
     ): int {
         $copied = 0;
         while (true) {
+            if ($beforeRead !== null) {
+                $beforeRead();
+            }
             $buf = @fread($from, $chunkSize);
             if ($buf === false) {
                 throw new TransferException($failureMessage);

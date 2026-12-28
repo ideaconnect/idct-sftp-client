@@ -182,7 +182,8 @@ interface SftpClientInterface
     /**
      * Open a session, in place of the one the client had. A connect() that
      * fails leaves the client without a session: a transfer call after it
-     * throws {@see ConnectionException} at once. Only one that is refused
+     * throws {@see ConnectionException} at once, and so does the transfer
+     * whose progress listener made the call. Only one that is refused
      * before it connects (a pin of the wrong shape, one the loaded ext-ssh2
      * cannot check, a credentials loader that throws) leaves the client as
      * it was.
@@ -244,6 +245,13 @@ interface SftpClientInterface
      * client. After close() a transfer call throws
      * {@see ConnectionException} at once, without a retry: call
      * {@see connect()} again first.
+     *
+     * Called while a transfer runs, from its progress listener or from a
+     * signal handler, close() stops that transfer: the transfer call throws
+     * {@see ConnectionException} before the next chunk, and the session ends
+     * after it. An upload stopped in the middle of the copy leaves its
+     * `.partial-` file on the server. Throwing from the listener does not
+     * (see {@see ProgressListenerInterface}).
      */
     public function close(): self;
 
