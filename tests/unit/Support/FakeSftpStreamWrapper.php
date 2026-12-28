@@ -38,7 +38,7 @@ final class FakeSftpStreamWrapper
      */
     public static array $deadHandles = [];
 
-    /** How many file streams are open: a session that ends under one crashes the real ext-ssh2. */
+    /** How many files and directories are open: a session that ends under one crashes the real ext-ssh2. */
     public static int $openStreams = 0;
 
     /**
@@ -243,6 +243,7 @@ final class FakeSftpStreamWrapper
         }
         $this->openedUri = $path;
         $this->dirNames = $names;
+        ++self::$openStreams;
 
         return true;
     }
@@ -260,6 +261,9 @@ final class FakeSftpStreamWrapper
     {
         $wasOpen = $this->dirNames !== null;
         $this->dirNames = null;
+        if ($wasOpen) {
+            --self::$openStreams;
+        }
 
         return $wasOpen;
     }

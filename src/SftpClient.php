@@ -183,7 +183,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** @var list<string> partials the running upload could not delete: its session was dead */
     private array $partialsLeft = [];
 
-    /** How many calls of {@see retry()} are running, one inside the other. */
+    /** How many calls of {@see running()} are running, one inside the other. */
     private int $callsRunning = 0;
 
     /**
@@ -720,10 +720,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /**
      * Ends the sessions {@see close()} has dropped. Never while a call runs:
      * a progress listener or a signal handler can call close() with a stream
-     * of the session open, and ext-ssh2 before 1.6.0 crashes PHP at the next
-     * use of that stream. Dropping the handles is not enough either: those
-     * versions keep a reference to the session for every `stat()` of an
-     * `ssh2.sftp://` path, and it would stay on the server until PHP ends.
+     * of the session open or a request over it still to come, and ext-ssh2
+     * before 1.6.0 crashes PHP at the next use of the session. Dropping the
+     * handles is not enough either: those versions keep a reference to the
+     * session for every `stat()` of an `ssh2.sftp://` path, and it would stay
+     * on the server until PHP ends.
      */
     private function endClosedSessions(): void
     {
@@ -1954,6 +1955,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** {@inheritDoc} */
     public function remove(string $remoteFilePath): self
     {
+        return $this->running(fn(): self => $this->doRemove($remoteFilePath));
+    }
+
+    /** The body of {@see remove()}: a stat, then the delete. */
+    private function doRemove(string $remoteFilePath): self
+    {
         $sftp = $this->requireSftp();
         $fullPath = PathValidator::joinRemote($this->remotePrefix, $remoteFilePath);
 
@@ -1972,6 +1979,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
     /** {@inheritDoc} */
     public function rename(string $remoteFilePath, string $newRemoteFilePath): self
+    {
+        return $this->running(fn(): self => $this->doRename($remoteFilePath, $newRemoteFilePath));
+    }
+
+    /** The body of {@see rename()}: a stat, then the rename. */
+    private function doRename(string $remoteFilePath, string $newRemoteFilePath): self
     {
         $sftp = $this->requireSftp();
         $from = PathValidator::joinRemote($this->remotePrefix, $remoteFilePath);
@@ -1992,6 +2005,16 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
     /** {@inheritDoc} */
     public function getFileList(string $remotePath, bool $includeDotEntries = false): array
+    {
+        return $this->running(fn(): array => $this->doGetFileList($remotePath, $includeDotEntries));
+    }
+
+    /**
+     * The body of {@see getFileList()}.
+     *
+     * @return list<string>
+     */
+    private function doGetFileList(string $remotePath, bool $includeDotEntries): array
     {
         PathValidator::validateRemotePath($remotePath);
 
@@ -2015,6 +2038,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         try {
             while (($entry = readdir($handle)) !== false) {
+                $this->requireSftp(); // a signal handler can have closed the client
                 if (! $includeDotEntries && ($entry === '.' || $entry === '..')) {
                     continue;
                 }
@@ -2041,8 +2065,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     {
         PathValidator::validateRemotePath($remotePath);
 
-        $sftp = $this->requireSftp();
-        $result = $this->ssh2->sftpStat($sftp, $remotePath);
+        $result = $this->running(fn(): array|false => $this->ssh2->sftpStat($this->requireSftp(), $remotePath));
         if ($result === false) {
             throw new RemoteFilesystemException('Unable to stat remote path: ' . $remotePath);
         }
@@ -2055,9 +2078,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     {
         PathValidator::validateRemotePath($path);
 
-        $sftp = $this->requireSftp();
-
-        if (! $this->ssh2->sftpMkdir($sftp, $path, $mode, $recursive)) {
+        if (! $this->running(fn(): bool => $this->ssh2->sftpMkdir($this->requireSftp(), $path, $mode, $recursive))) {
             throw new RemoteFilesystemException('Unable to create remote directory: ' . $path);
         }
 
@@ -2071,9 +2092,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     {
         PathValidator::validateRemotePath($path);
 
-        $sftp = $this->requireSftp();
-
-        if (! $this->ssh2->sftpRmdir($sftp, $path)) {
+        if (! $this->running(fn(): bool => $this->ssh2->sftpRmdir($this->requireSftp(), $path))) {
             throw new RemoteFilesystemException('Unable to remove remote directory: ' . $path);
         }
 
@@ -2444,6 +2463,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     public function removeDirectoryTree(string $remoteDir): self
     {
+        return $this->running(fn(): self => $this->doRemoveDirectoryTree($remoteDir));
+    }
+
+    /** The body of {@see removeDirectoryTree()}. */
+    private function doRemoveDirectoryTree(string $remoteDir): self
+    {
         PathValidator::validateRemotePath($remoteDir);
         // `/` becomes an empty path here, and getFileList() refuses that on
         // purpose: the server's root is never removed.
@@ -2773,6 +2798,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** {@inheritDoc} */
     public function fileExists(string $path): bool
     {
+        return $this->running(fn(): bool => $this->doFileExists($path));
+    }
+
+    /** The body of {@see fileExists()}: a relative path can take a REALPATH before the stat. */
+    private function doFileExists(string $path): bool
+    {
         PathValidator::validateRemotePath($path);
 
         $sftp = $this->requireSftp();
@@ -2792,15 +2823,17 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** {@inheritDoc} */
     public function ping(): bool
     {
-        $sftp = $this->sftp;
-        if ($sftp === null) {
-            return false;
-        }
+        return $this->running(function (): bool {
+            $sftp = $this->sftp;
+            if ($sftp === null) {
+                return false;
+            }
 
-        // Cheap liveness probe: stat the SFTP root. The adapter already
-        // @-suppresses warnings, so a torn-down peer returns false rather
-        // than throwing — matches the contract that ping() NEVER raises.
-        return $this->ssh2->sftpStat($sftp, '/') !== false;
+            // Cheap liveness probe: stat the SFTP root. The adapter already
+            // @-suppresses warnings, so a torn-down peer returns false rather
+            // than throwing — matches the contract that ping() NEVER raises.
+            return $this->ssh2->sftpStat($sftp, '/') !== false;
+        });
     }
 
     /**
@@ -2809,11 +2842,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function requireSession(): mixed
     {
-        if ($this->sshSession === null) {
+        // One read: a signal handler can call close() between two.
+        $sshSession = $this->sshSession;
+        if ($sshSession === null) {
             throw new ConnectionException('SSH session is not established. Call connect() first.');
         }
 
-        return $this->sshSession;
+        return $sshSession;
     }
 
     /**
@@ -2823,11 +2858,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function requireSftp(): mixed
     {
-        if ($this->sftp === null) {
+        // One read, as in requireSession().
+        $sftp = $this->sftp;
+        if ($sftp === null) {
             throw new ConnectionException('SFTP subsystem is not initialised. Call connect() first.');
         }
 
-        return $this->sftp;
+        return $sftp;
     }
 
     /**
@@ -2918,8 +2955,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
     /**
      * Runs an operation in the retry loop of {@see runAttempts()}, which
-     * explains the parameters. The outermost call ends the sessions that were
-     * closed meanwhile: every stream the operation opened is closed by then.
+     * explains the parameters, as a {@see running()} call.
      *
      * @template T
      * @param \Closure(): T $operation
@@ -2932,10 +2968,28 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ?\Closure $mayRetry = null,
         bool $connect = false,
     ): mixed {
+        return $this->running(fn(): mixed => $this->runAttempts($opName, $operation, $mayRetry, $connect));
+    }
+
+    /**
+     * Runs `$call` so that a {@see close()} meanwhile, from a progress
+     * listener or a signal handler, does not end the session under it. The
+     * outermost call ends the sessions that were closed: every stream and
+     * directory `$call` opened is closed by then, and its last request is over.
+     *
+     * Every request of a public method runs in here, through {@see retry()}
+     * or, when the call is never retried, directly.
+     *
+     * @template T
+     * @param \Closure(): T $call
+     * @return T
+     */
+    private function running(\Closure $call): mixed
+    {
         ++$this->callsRunning;
 
         try {
-            return $this->runAttempts($opName, $operation, $mayRetry, $connect);
+            return $call();
         } finally {
             if (--$this->callsRunning === 0) {
                 $this->endClosedSessions();
