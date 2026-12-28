@@ -612,6 +612,14 @@
   stream opened after that failed. Now only the active fixture
   unregisters it; a late one still deletes its own directory (#88).
 
+* Unit suite: a client that an earlier test left in a reference cycle
+  can no longer turn a later test risky. PHP could destroy it in the
+  middle of that test, the lines of its destructor then counted for the
+  test's coverage, and `beStrictAboutCoverageMetadata` with
+  `failOnRisky` turned CI red on correct code. `phpunit.xml.dist` sets
+  `controlGarbageCollector`, so PHPUnit switches PHP's automatic
+  collection off and collects between tests, after every 100th (#93).
+
 ### Documentation
 
 * `CONTRIBUTING.md`'s changelog rule names a heading for each kind of
