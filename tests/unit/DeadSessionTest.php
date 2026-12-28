@@ -1518,6 +1518,28 @@ final class DeadSessionTest extends TestCase
         self::assertSame($reconnects, $client->ping());
     }
 
+    /** Another server can have another login directory. */
+    public function testAConnectInASignalHandlerDoesNotKeepTheLoginDirectoryOfTheOldSession(): void
+    {
+        $this->plantTree();
+        $client = $this->client();
+        $askedOver = [];
+        FakeSftpStreamWrapper::$beforeCall = static function (string $made, string $uri) use ($client, &$askedOver): void {
+            if ($made === 'sftpRealpath') {
+                $askedOver[] = (string) parse_url($uri, PHP_URL_HOST);
+                if (\count($askedOver) === 1) {
+                    $client->close()->connect('other.example.com');
+                }
+            }
+        };
+
+        self::assertTrue($client->fileExists('tree/a.txt'));
+        self::assertSame(['1'], $askedOver);
+        self::assertTrue($client->fileExists('tree/a.txt'));
+        self::assertTrue($client->fileExists('tree/b.txt'));
+        self::assertSame(['1', '2'], $askedOver);
+    }
+
     /**
      * @return iterable<string, array{string, string}>
      */

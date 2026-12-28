@@ -2956,7 +2956,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     'Could not resolve the SFTP login directory for the relative remote path: ' . $path,
                 );
             }
-            $this->loginDirectory = $loginDirectory = $resolved;
+            $loginDirectory = $resolved;
+            // A signal handler can have connected to another server meanwhile.
+            if ($this->sftp === $sftp) {
+                $this->loginDirectory = $loginDirectory;
+            }
             $this->log('debug', 'SFTP login directory resolved', ['login_directory' => $resolved]);
         }
 
