@@ -85,6 +85,16 @@ final class KnownHostsFileTest extends TestCase
         );
     }
 
+    public function testACommentedOutLineTrustsNoHost(): void
+    {
+        $path = $this->tmpDir . '/commented-out';
+        $fp = str_repeat('e', 40);
+        file_put_contents($path, '#old.example.com,192.0.2.1 sha1-fpr ' . $fp . "\n");
+
+        $f = new KnownHostsFile($path);
+        self::assertSame(HostKeyDecision::NoEntries, $f->verifyHost('192.0.2.1', 22, $fp));
+    }
+
     public function testParserSkipsMalformedLines(): void
     {
         $path = $this->tmpDir . '/malformed';

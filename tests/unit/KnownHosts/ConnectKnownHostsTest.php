@@ -18,6 +18,7 @@ use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
@@ -187,7 +188,7 @@ final class ConnectKnownHostsTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{string|null, string|null, string}>
+     * @return iterable<string, array{string|null, string|null, string, string, string}>
      */
     public static function refusedHostKeys(): iterable
     {
@@ -195,16 +196,22 @@ final class ConnectKnownHostsTest extends TestCase
             str_repeat('f', 40),
             null,
             'Host key fingerprint mismatch for example.com:22',
+            'error',
+            'Host key fingerprint mismatch',
         ];
         yield 'a wrong known_hosts entry' => [
             null,
             'example.com sha1-fpr ' . str_repeat('f', 40) . "\n",
             'Known-hosts mismatch for example.com:22',
+            'error',
+            'Known-hosts: host key mismatch (possible MITM)',
         ];
         yield 'an unknown host under Reject' => [
             null,
             'other.example.com sha1-fpr ' . self::SERVER_FP . "\n",
             'Unknown host example.com:22',
+            'notice',
+            'Known-hosts: unknown host rejected',
         ];
     }
 
@@ -217,15 +224,24 @@ final class ConnectKnownHostsTest extends TestCase
         ?string $pin,
         ?string $knownHosts,
         string $message,
+        string $logLevel,
+        string $logMessage,
     ): void {
         $this->ssh2->expects(self::once())->method('connect');
         $this->ssh2->method('fingerprintFlags')->willReturn(1);
         $policy = $this->createMock(RetryPolicyInterface::class);
         $policy->expects(self::never())->method('nextDelayMs');
+        $logger = new CapturingLogger();
 
-        $this->expectException(HostKeyVerificationException::class);
-        $this->expectExceptionMessage($message);
-        $this->connectChecking($this->ssh2, $policy, $pin, $knownHosts);
+        try {
+            $this->connectChecking($this->ssh2, $policy, $pin, $knownHosts, $logger);
+            self::fail('The host key was accepted.');
+        } catch (HostKeyVerificationException $e) {
+            self::assertStringContainsString($message, $e->getMessage());
+        }
+
+        $last = $logger->records[\count($logger->records) - 1];
+        self::assertSame([$logLevel, $logMessage], [$last['level'], $last['message']]);
     }
 
     /**
@@ -320,6 +336,7 @@ final class ConnectKnownHostsTest extends TestCase
         RetryPolicyInterface $policy,
         ?string $pin,
         ?string $knownHosts,
+        ?CapturingLogger $logger = null,
     ): void {
         $path = null;
         if ($knownHosts !== null) {
@@ -327,6 +344,9 @@ final class ConnectKnownHostsTest extends TestCase
             file_put_contents($path, $knownHosts);
         }
         $client = new SftpClient(false, $ssh2, $policy);
+        if ($logger !== null) {
+            $client->setLogger($logger);
+        }
         $client->setCredentials(Credentials::withPassword('alice', 'secret'));
         $client->connect(
             'example.com',

@@ -15,6 +15,7 @@ use IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper;
 use IDCT\Networking\Ssh\Tests\Support\RecordingProgressListener;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -78,6 +79,7 @@ final class StreamingAndProgressTest extends TestCase
     {
         $client = new SftpClient(false, $this->ssh2, null, true, 64 * 1024);
         self::assertSame(65_536, $client->getChunkSize());
+        self::assertSame(1, (new SftpClient(false, $this->ssh2, null, true, 1))->getChunkSize());
     }
 
     public function testConstructorRejectsZeroChunkSize(): void
@@ -516,6 +518,104 @@ final class StreamingAndProgressTest extends TestCase
         );
         self::assertSame(['downloadStream', 3], $listener->events[0]['args']);
         self::assertSame([3], $listener->events[4]['args']);
+    }
+
+    // ─── empty files and the size check ────────────────────────────────
+
+    /**
+     * Each takes the empty file `in` to `out`. The fake server's root is a
+     * local directory, so that one file is the local source of the uploads and
+     * the remote source of the download.
+     *
+     * @return iterable<string, array{string, \Closure(SftpClient, string, RecordingProgressListener): mixed}>
+     */
+    public static function transfersOfAnEmptyFile(): iterable
+    {
+        yield 'upload()' => [
+            'upload',
+            static fn(SftpClient $c, string $root, RecordingProgressListener $l): SftpClient
+                => $c->upload($root . '/in', '/out', $l),
+        ];
+        yield 'uploadStream() with the expected size 0' => [
+            'uploadStream',
+            static function (SftpClient $c, string $root, RecordingProgressListener $l): void {
+                $source = fopen($root . '/in', 'rb');
+                self::assertNotFalse($source);
+                $c->uploadStream($source, '/out', 0, $l);
+                fclose($source);
+            },
+        ];
+        yield 'resumeUpload()' => [
+            'resumeUpload',
+            static fn(SftpClient $c, string $root, RecordingProgressListener $l): SftpClient
+                => $c->resumeUpload($root . '/in', '/out', progress: $l),
+        ];
+        yield 'download()' => [
+            'download',
+            static fn(SftpClient $c, string $root, RecordingProgressListener $l): SftpClient
+                => $c->download('/in', $root . '/out', $l),
+        ];
+    }
+
+    /**
+     * @param \Closure(SftpClient, string, RecordingProgressListener): mixed $transfer
+     */
+    #[DataProvider('transfersOfAnEmptyFile')]
+    public function testAnEmptyFileArrivesEmptyAndIsReportedAsZeroBytes(string $operation, \Closure $transfer): void
+    {
+        $this->fixture->writeRemote('/in', '');
+        $listener = new RecordingProgressListener();
+        $client = $this->newConnectedClient(verifyFileSize: true);
+        $this->ssh2->method('sftpStreamUri')->willReturnCallback(
+            static fn(object $h, string $p): string => 'ssh2.sftp://1/' . ltrim($p, '/'),
+        );
+        $this->ssh2->method('sftpStat')->willReturnCallback(
+            fn(mixed $h, string $p): array|false => $this->fixture->sftpStat($p),
+        );
+        $this->ssh2->method('sftpRename')->willReturnCallback(
+            fn(mixed $h, string $from, string $to): bool
+                => rename($this->fixture->rootDir . $from, $this->fixture->rootDir . $to),
+        );
+
+        $transfer($client, $this->fixture->rootDir, $listener);
+
+        self::assertSame('', $this->fixture->readRemote('/out'));
+        self::assertSame(
+            [
+                ['event' => 'started', 'args' => [$operation, 0]],
+                ['event' => 'completed', 'args' => [0]],
+            ],
+            $listener->events,
+        );
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function waysToLeaveTheSizeCheckOff(): iterable
+    {
+        yield 'by default' => [false];
+        yield 'switched off again' => [true];
+    }
+
+    #[DataProvider('waysToLeaveTheSizeCheckOff')]
+    public function testAWrongSizeFromTheServerPassesWithoutTheSizeCheck(bool $switchedOffAgain): void
+    {
+        $this->fixture->writeRemote('/in', 'abc');
+        $client = $switchedOffAgain
+            ? (new SftpClient(true, $this->ssh2, new NoRetryPolicy()))->disableFileSizeVerification()
+            : new SftpClient(ssh2: $this->ssh2, retryPolicy: new NoRetryPolicy());
+        $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+        $this->ssh2->method('connect')->willReturn($this->session);
+        $this->ssh2->method('authPassword')->willReturn(true);
+        $this->ssh2->method('sftp')->willReturn($this->sftpHandle);
+        $this->ssh2->method('sftpStreamUri')->willReturn('ssh2.sftp://1/in');
+        $this->ssh2->method('sftpStat')->willReturn(['size' => 99]);
+        $client->connect('example.com');
+
+        $client->download('/in', $this->fixture->rootDir . '/out');
+
+        self::assertSame('abc', $this->fixture->readRemote('/out'));
     }
 
     // ─── chunkSize integration ─────────────────────────────────────────
