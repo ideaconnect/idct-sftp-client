@@ -580,6 +580,24 @@
     It used to go on over the new session, and when that was on another
     server it could delete files under the same path there.
 
+* `uploadDirectory()` no longer ends with one of PHP's own exceptions when
+  a sent file is gone or a local directory cannot be read (#105).
+  - A progress listener may move, delete or change a file in
+    `completed()`. The file counts in `filesTransferred`, and
+    `bytesTransferred` has the bytes that were sent for it. The size used
+    to be read from disk after `completed()`: for a file that was gone the
+    call threw `RuntimeException` and sent no further file, and with
+    `bestEffort` the file was counted in `filesTransferred` and listed in
+    `failures`.
+  - A local directory that cannot be read is a `ConfigurationException`
+    with the path and PHP's reason in its message. It was an
+    `UnexpectedValueException`, which `catch (SshException $e)` does not
+    catch. With `bestEffort` a subdirectory like that is one entry in
+    `failures`, as before; for `$localDir` itself the call still throws.
+  - Who sees a change: code that catches `UnexpectedValueException` around
+    `uploadDirectory()`, or looks for it in `exceptionClass`, has to look
+    for `ConfigurationException`.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`

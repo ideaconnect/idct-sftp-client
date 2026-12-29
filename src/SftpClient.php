@@ -859,7 +859,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ?string $remoteFileName = null,
         ?ProgressListenerInterface $progress = null,
     ): self {
-        $this->retryUpload('upload', fn(): bool => $this->doUpload($localFilePath, $remoteFileName, $progress));
+        $this->retryUpload('upload', fn(): int|false => $this->doUpload($localFilePath, $remoteFileName, $progress));
 
         return $this;
     }
@@ -874,16 +874,17 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      *
      * @param bool $mayReplace whether an entry that the rename finds at
      *        `$finalPath` may be replaced
-     * @return bool false when `$mayReplace` is false and such an entry is
-     *        there: it was left alone, the partial is deleted and the
-     *        listener was told `failed()`. Only an atomic upload can tell.
+     * @return int<0, max>|false the number of bytes sent, or false when
+     *        `$mayReplace` is false and such an entry is there: it was left
+     *        alone, the partial is deleted and the listener was told
+     *        `failed()`. Only an atomic upload can tell.
      */
     private function doUpload(
         string $localFilePath,
         ?string $remoteFileName,
         ?ProgressListenerInterface $progress,
         bool $mayReplace = true,
-    ): bool {
+    ): int|false {
         $sftp = $this->requireSftp();
 
         if (! is_file($localFilePath)) {
@@ -935,7 +936,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
 
                 try {
-                    StreamCopier::copy(
+                    $sent = StreamCopier::copy(
                         $localStream,
                         $remoteStream,
                         $this->chunkSize,
@@ -999,7 +1000,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             'atomic' => $useAtomic,
         ]);
 
-        return true;
+        return $sent;
     }
 
     /** {@inheritDoc} */
@@ -2239,7 +2240,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         array &$skipped,
         array &$failures,
     ): void {
-        $iter = new \DirectoryIterator($localDir);
+        try {
+            $iter = new \DirectoryIterator($localDir);
+        } catch (\UnexpectedValueException $e) {
+            throw new ConfigurationException(
+                'uploadDirectory(): unable to read local directory ' . $localDir . ': ' . $e->getMessage(),
+                previous: $e,
+            );
+        }
         foreach ($iter as $info) {
             if ($info->isDot()) {
                 continue;
@@ -2334,10 +2342,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 // A file that appears during the upload is the same conflict.
                 // The check above stays outside the retry: a second attempt
                 // may find what the first one wrote.
-                if ($exists || ! $this->retryUpload(
+                $sent = $exists ? false : $this->retryUpload(
                     'upload',
-                    fn(): bool => $this->doUpload($localPath, $remotePath, $progress, $mayReplace),
-                )) {
+                    fn(): int|false => $this->doUpload($localPath, $remotePath, $progress, $mayReplace),
+                );
+                // Not `! $sent`: an empty file sends 0 bytes.
+                if ($sent === false) {
                     if ($onConflict === ConflictPolicy::Skip) {
                         $skipped[] = $localPath;
                         $this->log('debug', 'SFTP upload directory skipped existing', [
@@ -2355,7 +2365,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     );
                 }
                 $files++;
-                $bytes += max(0, (int) $info->getSize());
+                // Not the size on disk: the listener may have moved or
+                // changed the file.
+                $bytes += $sent;
             } catch (\Throwable $e) {
                 if (! $bestEffort) {
                     throw $e;

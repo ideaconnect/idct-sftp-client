@@ -6,6 +6,7 @@ namespace IDCT\Networking\Ssh\Tests;
 
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Directory\DirectoryFailure;
 use IDCT\Networking\Ssh\Directory\DownloadResult;
 use IDCT\Networking\Ssh\Directory\EntryType;
 use IDCT\Networking\Ssh\Directory\RemoteEntry;
@@ -14,6 +15,8 @@ use IDCT\Networking\Ssh\Directory\UploadResult;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\InvalidPathException;
 use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
+use IDCT\Networking\Ssh\Exception\TransferException;
+use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
@@ -54,6 +57,7 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(EntryType::class)]
 #[UsesClass(UploadResult::class)]
 #[UsesClass(DownloadResult::class)]
+#[UsesClass(DirectoryFailure::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Directory\SymlinkPolicy::class)]
 final class DirectoryOperationsTest extends TestCase
 {
@@ -798,6 +802,163 @@ final class DirectoryOperationsTest extends TestCase
         $client->uploadDirectory($root, '/remote');
     }
 
+    /** @return iterable<string, array{bool, bool}> */
+    public static function listenersThatTouchASentFile(): iterable
+    {
+        yield 'moved away, strict' => [true, false];
+        yield 'moved away, best effort' => [true, true];
+        yield 'emptied, strict' => [false, false];
+        yield 'emptied, best effort' => [false, true];
+    }
+
+    #[DataProvider('listenersThatTouchASentFile')]
+    public function testUploadDirectoryCountsWhatItSentWhateverTheListenerDoesToTheFile(
+        bool $moveAway,
+        bool $bestEffort,
+    ): void {
+        $root = $this->fixture->rootDir . '/src';
+        $archive = $this->fixture->rootDir . '/archive';
+        mkdir($root);
+        mkdir($archive);
+        $contents = ['a.txt' => 'aaa', 'b.txt' => 'bb', 'empty.txt' => ''];
+        foreach ($contents as $name => $content) {
+            file_put_contents($root . '/' . $name, $content);
+        }
+        $listener = $this->onEvery('completed', function () use ($root, $archive, $contents, $moveAway): void {
+            foreach (array_keys($contents) as $name) {
+                if (is_file($root . '/' . $name) && $this->fixture->remoteExists('/remote/dest/' . $name)) {
+                    $moveAway
+                        ? rename($root . '/' . $name, $archive . '/' . $name)
+                        : file_put_contents($root . '/' . $name, '');
+                }
+            }
+            clearstatcache();
+        });
+
+        $result = $this->newConnectedClientWithFakeFs()
+            ->uploadDirectory($root, '/remote/dest', progress: $listener, bestEffort: $bestEffort);
+
+        self::assertSame(3, $result->filesTransferred);
+        self::assertSame(5, $result->bytesTransferred);
+        self::assertSame([], $result->failures);
+        self::assertSame([], $result->skipped);
+        foreach ($contents as $name => $content) {
+            self::assertSame($content, $this->fixture->readRemote('/remote/dest/' . $name));
+        }
+    }
+
+    public function testUploadDirectoryCountsTheBytesOfAFileThatGrewBeforeItWasCopied(): void
+    {
+        $root = $this->fixture->rootDir . '/src';
+        mkdir($root);
+        file_put_contents($root . '/app.log', 'ab');
+        $listener = $this->onEvery('started', function () use ($root): void {
+            file_put_contents($root . '/app.log', 'cdefghij', FILE_APPEND);
+            clearstatcache();
+        });
+
+        $result = $this->newConnectedClientWithFakeFs()
+            ->uploadDirectory($root, '/remote/dest', progress: $listener);
+
+        self::assertSame('abcdefghij', $this->fixture->readRemote('/remote/dest/app.log'));
+        self::assertSame(10, $result->bytesTransferred);
+    }
+
+    public function testUploadDirectoryRecordsALinkWithoutATargetAsATransferFailure(): void
+    {
+        $root = $this->fixture->rootDir . '/src';
+        mkdir($root);
+        symlink($root . '/gone', $root . '/link');
+
+        $result = $this->newConnectedClientWithFakeFs()
+            ->uploadDirectory($root, '/remote/dest', symlinks: SymlinkPolicy::Follow, bestEffort: true);
+
+        self::assertSame(0, $result->filesTransferred);
+        self::assertCount(1, $result->failures);
+        self::assertSame($root . '/link', $result->failures[0]->path);
+        self::assertSame(TransferException::class, $result->failures[0]->exceptionClass);
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function failureModes(): iterable
+    {
+        yield 'strict' => [false];
+        yield 'best effort' => [true];
+    }
+
+    #[DataProvider('failureModes')]
+    public function testUploadDirectoryThrowsForALocalDirItCannotRead(bool $bestEffort): void
+    {
+        if (posix_getuid() === 0) {
+            self::markTestSkipped('Cannot make a directory unreadable to root.');
+        }
+        $root = $this->fixture->rootDir . '/src';
+        mkdir($root);
+        $client = $this->newConnectedClientWithFakeFs();
+        chmod($root, 0o000);
+
+        try {
+            $client->uploadDirectory($root, '/remote/dest', bestEffort: $bestEffort);
+            self::fail('An unreadable local directory must not give a result.');
+        } catch (ConfigurationException $e) {
+            $previous = $e->getPrevious();
+            self::assertInstanceOf(\UnexpectedValueException::class, $previous);
+            self::assertSame(
+                'uploadDirectory(): unable to read local directory ' . $root . ': ' . $previous->getMessage(),
+                $e->getMessage(),
+            );
+            self::assertStringContainsString('Permission denied', $e->getMessage());
+        } finally {
+            chmod($root, 0o755);
+        }
+    }
+
+    public function testUploadDirectoryThrowsForASubdirectoryItCannotRead(): void
+    {
+        if (posix_getuid() === 0) {
+            self::markTestSkipped('Cannot make a directory unreadable to root.');
+        }
+        $root = $this->fixture->rootDir . '/src';
+        mkdir($root . '/locked', 0o755, true);
+        $client = $this->newConnectedClientWithFakeFs();
+        chmod($root . '/locked', 0o000);
+
+        try {
+            $this->expectException(ConfigurationException::class);
+            $this->expectExceptionMessage('unable to read local directory ' . $root . '/locked: ');
+            $client->uploadDirectory($root, '/remote/dest');
+        } finally {
+            chmod($root . '/locked', 0o755);
+        }
+    }
+
+    public function testUploadDirectoryRecordsASubdirectoryItCannotReadAndSendsTheRest(): void
+    {
+        if (posix_getuid() === 0) {
+            self::markTestSkipped('Cannot make a directory unreadable to root.');
+        }
+        $root = $this->fixture->rootDir . '/src';
+        mkdir($root . '/locked', 0o755, true);
+        file_put_contents($root . '/a.txt', 'aaa');
+        file_put_contents($root . '/b.txt', 'bb');
+        $client = $this->newConnectedClientWithFakeFs();
+        chmod($root . '/locked', 0o000);
+
+        try {
+            $result = $client->uploadDirectory($root, '/remote/dest', bestEffort: true);
+        } finally {
+            chmod($root . '/locked', 0o755);
+        }
+
+        self::assertSame(2, $result->filesTransferred);
+        self::assertSame('aaa', $this->fixture->readRemote('/remote/dest/a.txt'));
+        self::assertSame('bb', $this->fixture->readRemote('/remote/dest/b.txt'));
+        self::assertCount(1, $result->failures);
+        self::assertSame($root . '/locked', $result->failures[0]->path);
+        self::assertSame(ConfigurationException::class, $result->failures[0]->exceptionClass);
+        self::assertStringContainsString('Permission denied', $result->failures[0]->reason);
+    }
+
     // ─── downloadDirectory ────────────────────────────────────────────
 
     public function testDownloadDirectoryRoundTripsNestedTree(): void
@@ -1062,6 +1223,32 @@ final class DirectoryOperationsTest extends TestCase
     }
 
     // ─── helpers ───────────────────────────────────────────────────────
+
+    /** A listener that runs `$then` at every `started` or `completed` event, whichever `$event` names. */
+    private function onEvery(string $event, \Closure $then): ProgressListenerInterface
+    {
+        return new class ($event, $then) implements ProgressListenerInterface {
+            public function __construct(private readonly string $event, private readonly \Closure $then) {}
+
+            public function started(string $operation, ?int $totalBytes): void
+            {
+                if ($this->event === 'started') {
+                    ($this->then)();
+                }
+            }
+
+            public function progress(int $bytesDone): void {}
+
+            public function completed(int $bytesDone): void
+            {
+                if ($this->event === 'completed') {
+                    ($this->then)();
+                }
+            }
+
+            public function failed(\Throwable $e): void {}
+        };
+    }
 
     /** Links `$link` to `$target`, both paths on the fake server. */
     private function link(string $target, string $link): void
