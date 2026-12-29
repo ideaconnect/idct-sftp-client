@@ -141,7 +141,9 @@ interface SftpClientInterface
      * between, the old file is in the backup. When the second rename fails,
      * the backup is moved back. A directory at the destination is never
      * replaced, and a refused rename is not retried. A session that drops
-     * at the first rename is not a refusal, and is retried.
+     * at the first rename is not a refusal, and is retried. A drop at a
+     * later rename is a {@see TransferException} that names the places
+     * where the old file can be, and is not retried.
      * {@see uploadDirectory()} moves a file aside only under
      * `ConflictPolicy::Overwrite`.
      *

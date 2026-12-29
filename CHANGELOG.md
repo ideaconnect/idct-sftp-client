@@ -82,12 +82,19 @@
     `.resume` partial after a failure, and a later call only repeats the
     rename. A session that drops at the first rename is not a refusal: it is
     still retried (#55).
+  - A session that drops at a later rename is a `TransferException` and
+    is not retried (#106). The server may have made that rename or not,
+    so the message names both places: if the backup exists it is the old
+    file, and a file at the destination is the new one; otherwise the
+    old file is at the destination. No later call deletes a backup that
+    was left.
   - The extra requests (a stat, two renames, an unlink) happen only when
     the first rename fails: a new destination costs nothing extra. The
     destination is missing for the moment between the two renames but
     never half-written. A backup that cannot be deleted is logged as a
     warning (`SFTP backup cleanup failed`) and the upload still
-    succeeds.
+    succeeds; `reason` says whether the server refused or the session
+    dropped.
   - The `getMessage()` text of a rename failure changed (it starts with
     `Could not move the upload into place at ...`); message text is not
     part of the covered surface (see [COMPATIBILITY.md](COMPATIBILITY.md)).

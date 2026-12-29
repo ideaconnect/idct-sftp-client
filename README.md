@@ -348,10 +348,9 @@ renames the partial into place and deletes the backup. `upload()`,
 `uploadDirectory()` with its default `ConflictPolicy::Overwrite`.
 
 - The destination is missing between the two renames, but it never
-  holds a half-written file. If the process or the connection dies in
-  that moment, the old file is in the `.{basename}.backup-{hex}`
-  sibling.
-- If the second rename fails, the old file is moved back and the call
+  holds a half-written file. If the process dies in that moment, the old
+  file is in the `.{basename}.backup-{hex}` sibling.
+- If the second of them fails, the old file is moved back and the call
   throws. If moving it back fails too, the exception message names the
   backup's path.
 - A directory, or anything else that is not a regular file, at the
@@ -359,6 +358,15 @@ renames the partial into place and deletes the backup. `upload()`,
 - A refused rename is not retried: sending the file again gets the same
   answer. A session that drops at the first rename is not a refusal, and is
   retried.
+- A session that drops at a later rename is a `TransferException` and is
+  not retried. The server may have made that rename or not, so the
+  message names both places: if the backup exists it is the old file,
+  and a file at the destination is the new one; otherwise the old file
+  is at the destination.
+- A drop at the delete of the backup does not fail the call: the new
+  file is in place. A `warning` (`SFTP backup cleanup failed`, with the
+  path under `backup`) names the backup, which may be gone already. No
+  later call deletes a backup that was left.
 - A new destination costs nothing extra: the extra requests happen only
   when the first rename fails.
 
