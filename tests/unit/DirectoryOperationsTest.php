@@ -614,6 +614,70 @@ final class DirectoryOperationsTest extends TestCase
         self::assertSame(EntryType::Symlink, $byPath['/tree/special']->type);
     }
 
+    public function testWalkFollowGoesOnPastEveryLinkItDoesNotEnter(): void
+    {
+        $this->fixture->writeRemote('/outside/file', 'x');
+        $this->fixture->writeRemote('/outside/dir/in.txt', 'x');
+        posix_mkfifo($this->fixture->rootDir . '/outside/pipe', 0o644);
+        // A plain file is the last name: a walk that stops early misses it.
+        $this->fixture->writeRemote('/tree/z.txt', 'x');
+        $this->link('/outside/gone', '/tree/a-dangling');
+        $this->link('/outside/pipe', '/tree/b-pipe');
+        $this->link('/outside/file', '/tree/c-file');
+        $this->link('/tree', '/tree/d-cycle');
+        $this->link('/outside/dir', '/tree/e-dir');
+
+        self::assertSame([
+            '/tree/a-dangling' => EntryType::Symlink,
+            '/tree/b-pipe' => EntryType::Symlink,
+            '/tree/c-file' => EntryType::File,
+            '/tree/e-dir/in.txt' => EntryType::File,
+            '/tree/e-dir' => EntryType::Directory,
+            '/tree/z.txt' => EntryType::File,
+        ], $this->followed($this->newConnectedClientWithFakeFs(), '/tree'));
+    }
+
+    public function testWalkGivesZeroForAnEmptyFileAndNoSizeWhereTheServerSendsNone(): void
+    {
+        $this->fixture->writeRemote('/tree/empty', '');
+        $this->fixture->writeRemote('/tree/unsized', 'x');
+        $this->link('/tree/empty', '/tree/link');
+        $client = $this->newConnectedClientWithFakeFs(
+            sftpStat: function (mixed $h, string $p): array|false {
+                $stat = $this->fixture->sftpStat($p);
+                if ($p === '/tree/unsized' && $stat !== false) {
+                    unset($stat['size']);
+                }
+
+                return $stat;
+            },
+        );
+
+        $sizes = [];
+        foreach ($client->walk('/tree', SymlinkPolicy::Follow) as $entry) {
+            $sizes[$entry->path] = $entry->size;
+        }
+
+        self::assertSame(['/tree/empty' => 0, '/tree/link' => 0, '/tree/unsized' => null], $sizes);
+    }
+
+    public function testAFifoOnTheServerIsListedAsOtherAndSkippedByADownload(): void
+    {
+        $this->fixture->writeRemote('/source/b.txt', 'bb');
+        posix_mkfifo($this->fixture->rootDir . '/source/a-pipe', 0o644);
+        $localDest = $this->fixture->rootDir . '/dest';
+        $client = $this->newConnectedClientWithFakeFs();
+
+        self::assertSame(
+            ['/source/a-pipe' => EntryType::Other, '/source/b.txt' => EntryType::File],
+            $this->followed($client, '/source'),
+        );
+        $result = $client->downloadDirectory('/source', $localDest);
+
+        self::assertSame(['/source/a-pipe'], $result->skipped);
+        self::assertSame('bb', file_get_contents($localDest . '/b.txt'));
+    }
+
     public function testWalkFallsBackToSftpStatWhenLstatUnsupported(): void
     {
         // Simulate ancient libssh2 by making the stream-wrapper's url_stat
@@ -697,6 +761,82 @@ final class DirectoryOperationsTest extends TestCase
         self::assertSame(1, $result->filesTransferred); // only the regular file
         self::assertCount(1, $result->skipped);
         self::assertSame($root . '/link.txt', $result->skipped[0]);
+    }
+
+    /**
+     * @return iterable<string, array{SymlinkPolicy, string}>
+     */
+    public static function linksAnUploadSkips(): iterable
+    {
+        yield 'any link under Skip' => [SymlinkPolicy::Skip, ''];
+        yield 'a cycle under Follow' => [SymlinkPolicy::Follow, ' (cycle)'];
+    }
+
+    #[DataProvider('linksAnUploadSkips')]
+    public function testUploadDirectorySendsTheRestAfterASkippedLink(SymlinkPolicy $symlinks, string $suffix): void
+    {
+        $client = $this->newConnectedClientWithFakeFs();
+        $linkListedFirst = [];
+        // A local directory is listed in the filesystem's own order. With two
+        // names, each the link once, and each entry made first once, one of
+        // the four directories lists its link before its file.
+        foreach ([['a', 'b'], ['b', 'a']] as [$link, $file]) {
+            foreach ([true, false] as $linkMadeFirst) {
+                $name = $link . '-' . (int) $linkMadeFirst;
+                $root = $this->fixture->rootDir . '/' . $name;
+                mkdir($root);
+                if ($linkMadeFirst) {
+                    symlink($root, $root . '/' . $link);
+                    file_put_contents($root . '/' . $file, 'x');
+                } else {
+                    file_put_contents($root . '/' . $file, 'x');
+                    symlink($root, $root . '/' . $link);
+                }
+                $listed = array_values(array_diff(scandir($root, SCANDIR_SORT_NONE), ['.', '..']));
+                $linkListedFirst[] = $listed[0] === $link;
+
+                $result = $client->uploadDirectory($root, '/remote/' . $name, symlinks: $symlinks);
+
+                self::assertSame([$root . '/' . $link . $suffix], $result->skipped);
+                self::assertSame('x', $this->fixture->readRemote('/remote/' . $name . '/' . $file));
+            }
+        }
+        self::assertContains(true, $linkListedFirst, 'No directory lists its link first, so nothing is proven.');
+    }
+
+    public function testUploadDirectoryCreatesDirectoriesWithMode0755(): void
+    {
+        $root = $this->fixture->rootDir . '/src';
+        mkdir($root . '/sub', 0o755, true);
+        $made = [];
+        $client = $this->newConnectedClientWithFakeFs(
+            sftpMkdir: function (mixed $h, string $p, int $mode, bool $recursive) use (&$made): bool {
+                $made[] = [$p, $mode];
+
+                return mkdir($this->fixture->rootDir . $p, $mode, $recursive);
+            },
+        );
+
+        // With trailing slashes, which the paths on the server must not keep.
+        $client->uploadDirectory($root . '/', '/remote/');
+
+        self::assertSame([['/remote', 0o755], ['/remote/sub', 0o755]], $made);
+    }
+
+    public function testUploadDirectoryDoesNotCreateAMissingRootOnTheWayToASubdirectory(): void
+    {
+        $root = $this->fixture->rootDir . '/src';
+        mkdir($root . '/sub', 0o755, true);
+        file_put_contents($root . '/sub/x.txt', '1');
+        $client = $this->newConnectedClientWithFakeFs();
+
+        try {
+            $client->uploadDirectory($root, '/missing', createRemoteDir: false);
+            self::fail('The upload went on without its remote root.');
+        } catch (RemoteFilesystemException) {
+        }
+
+        self::assertFalse($this->fixture->remoteExists('/missing'));
     }
 
     public function testUploadDirectoryRejectsMissingLocalDir(): void
@@ -1012,6 +1152,28 @@ final class DirectoryOperationsTest extends TestCase
         self::assertFileExists($localDest . '/x.txt');
     }
 
+    public function testDownloadDirectoryCreatesLocalDirectoriesWithMode0755(): void
+    {
+        mkdir($this->fixture->rootDir . '/source/sub', 0o755, true);
+        $localDest = $this->fixture->rootDir . '/dest';
+        $client = $this->newConnectedClientWithFakeFs();
+
+        // Under the usual umask of 022 a mode of 0777 looks like 0755.
+        $umask = umask(0);
+
+        try {
+            $client->downloadDirectory('/source', $localDest);
+        } finally {
+            umask($umask);
+        }
+
+        clearstatcache();
+        self::assertSame(
+            [0o755, 0o755],
+            [fileperms($localDest) & 0o777, fileperms($localDest . '/sub') & 0o777],
+        );
+    }
+
     public function testDownloadDirectoryDownloadsTheServersRoot(): void
     {
         $this->fixture->writeRemote('/a/x.txt', 'x');
@@ -1109,6 +1271,36 @@ final class DirectoryOperationsTest extends TestCase
         $client->removeDirectoryTree('/tree');
 
         self::assertFalse(file_exists($this->fixture->rootDir . '/tree'));
+    }
+
+    public function testRemoveDirectoryTreeSeesALinkThatTookADirectorysPlaceAfterAWalk(): void
+    {
+        $this->fixture->writeRemote('/outside/keep.txt', 'x');
+        mkdir($this->fixture->rootDir . '/tree/dir', 0o755, true);
+        $client = $this->newConnectedClientWithFakeFs(
+            // Not the fixture's sftpStat(): that one empties PHP's stat cache.
+            sftpStat: static fn(): array => ['mode' => 0o040755],
+        );
+        // The first walk loads the classes, which empties the cache too. The
+        // second one leaves PHP's answer "directory" for /tree/dir behind.
+        iterator_to_array($client->walk('/tree'), false);
+        iterator_to_array($client->walk('/tree'), false);
+
+        // Another client's change. PHP's own rmdir() would empty the cache, and
+        // so would an assertion before the call under test.
+        $swap = proc_open(
+            [
+                'sh', '-c', 'rmdir "$0" && ln -s "$1" "$0"',
+                $this->fixture->rootDir . '/tree/dir', $this->fixture->rootDir . '/outside',
+            ],
+            [],
+            $pipes,
+        );
+        $swapped = $swap === false ? false : proc_close($swap);
+        $client->removeDirectoryTree('/tree');
+
+        self::assertSame(0, $swapped);
+        self::assertSame('x', $this->fixture->readRemote('/outside/keep.txt'));
     }
 
     public function testRemoveDirectoryTreeRaisesWhenUnlinkRefused(): void

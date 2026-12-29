@@ -16,6 +16,7 @@ use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -558,10 +559,21 @@ final class DirectoryPolicyTest extends TestCase
         $localDest = $this->fixture->rootDir . '/dest';
 
         $client = $this->newConnectedClientWithFakeFs();
+        $logger = new CapturingLogger();
+        $client->setLogger($logger);
+
+        // Under Skip the link is left out as asked, so there is nothing to tell.
+        $client->downloadDirectory('/source', $localDest);
+        self::assertSame([], $logger->at('notice'));
+
         $result = $client->downloadDirectory(
             '/source',
             $localDest,
             symlinks: SymlinkPolicy::Follow,
+        );
+        self::assertSame(
+            ['/source/link.txt'],
+            array_column(array_column($logger->at('notice'), 'context'), 'remote'),
         );
 
         // Skipped contains the link.

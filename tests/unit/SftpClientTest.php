@@ -6,6 +6,7 @@ namespace IDCT\Networking\Ssh\Tests;
 
 use IDCT\Networking\Ssh\Auth\AuthMode;
 use IDCT\Networking\Ssh\Auth\Credentials;
+use IDCT\Networking\Ssh\Directory\DownloadResult;
 use IDCT\Networking\Ssh\Exception\AuthenticationException;
 use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\Exception\ConnectionException;
@@ -951,6 +952,7 @@ final class SftpClientTest extends TestCase
     {
         $client = $this->newConnectedClient();
         $this->ssh2->method('sftpStat')->willReturn(false);
+        $this->ssh2->expects(self::never())->method('sftpUnlink');
         $this->expectException(RemoteFilesystemException::class);
         $client->remove('/x');
     }
@@ -978,6 +980,7 @@ final class SftpClientTest extends TestCase
     {
         $client = $this->newConnectedClient();
         $this->ssh2->method('sftpStat')->willReturn(false);
+        $this->ssh2->expects(self::never())->method('sftpRename');
         $this->expectException(RemoteFilesystemException::class);
         $client->rename('/a', '/b');
     }
@@ -1126,6 +1129,21 @@ final class SftpClientTest extends TestCase
         self::assertFalse($client->fileExists('/nope'));
     }
 
+    public function testFileExistsAsksTheServerEveryTime(): void
+    {
+        $this->fixture->writeRemote('/f', 'x');
+        $client = $this->newConnectedClient();
+        $this->ssh2->method('sftpStreamUri')->willReturn('ssh2.sftp://1/f');
+
+        // No assertion between the two calls: the first one of its kind loads
+        // a class, and that empties PHP's stat cache.
+        $first = $client->fileExists('/f');
+        FakeSftpStreamWrapper::$statFailures['ssh2.sftp://1/f'] = true;
+        $second = $client->fileExists('/f');
+
+        self::assertSame([true, false], [$first, $second]);
+    }
+
     public function testFileExistsThrowsWithoutASession(): void
     {
         $client = new SftpClient(false, $this->ssh2);
@@ -1147,6 +1165,44 @@ final class SftpClientTest extends TestCase
         $this->ssh2->expects(self::never())->method('sftpStat');
         $this->expectException(InvalidPathException::class);
         $client->download('/data/../etc/passwd');
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(SftpClient, string): mixed}>
+     */
+    public static function callsThatTakeARemotePath(): iterable
+    {
+        $path = '/data/../etc';
+
+        yield 'scpDownload()' => [static fn(SftpClient $c): SftpClient => $c->scpDownload($path)];
+        yield 'stat()' => [static fn(SftpClient $c): array => $c->stat($path)];
+        yield 'removeDirectory()' => [static fn(SftpClient $c): SftpClient => $c->removeDirectory($path)];
+        yield 'removeDirectoryTree()' => [static fn(SftpClient $c): SftpClient => $c->removeDirectoryTree($path)];
+        yield 'walk()' => [static fn(SftpClient $c): iterable => $c->walk($path)];
+        yield 'downloadDirectory()' => [
+            static fn(SftpClient $c, string $localDir): DownloadResult => $c->downloadDirectory($path, $localDir),
+        ];
+    }
+
+    /**
+     * On a client that never connected: a connected one can refuse the path
+     * further in, and then the first check is never missed.
+     *
+     * @param \Closure(SftpClient, string): mixed $call
+     */
+    #[DataProvider('callsThatTakeARemotePath')]
+    public function testATraversalPathIsRefusedBeforeAnythingElse(\Closure $call): void
+    {
+        $client = new SftpClient(false, $this->ssh2);
+        $localDir = $this->fixture->rootDir . '/dest';
+
+        try {
+            $call($client, $localDir);
+            self::fail('The path was accepted.');
+        } catch (InvalidPathException) {
+        }
+
+        self::assertDirectoryDoesNotExist($localDir);
     }
 
     public function testUploadRejectsTraversalRemoteName(): void

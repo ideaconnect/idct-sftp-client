@@ -716,6 +716,15 @@
   got the tests that were missing. The score was 96 % and is 88 % now,
   so the gates in `infection.json5` go from 93 / 94 to 86 / 86 (#109).
 
+* Unit suite: tests for the gaps the mutation job shows since #109.
+  Among them: a skipped link that ends an upload or a `walk()`, an old
+  answer from PHP's stat cache in `fileExists()` and
+  `removeDirectoryTree()`, calls that no longer check their remote path,
+  a commented-out `known_hosts` line that is trusted, and an empty file
+  reported as one byte. The library itself is unchanged. The score goes
+  from 88 % to 91 %, and the gates in `infection.json5` from 86 / 86 to
+  89 / 89 (#110).
+
 ### Documentation
 
 * `CONTRIBUTING.md`'s changelog rule names a heading for each kind of
