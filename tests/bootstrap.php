@@ -21,6 +21,21 @@ declare(strict_types=1);
  */
 require __DIR__ . '/../vendor/autoload.php';
 
+// In a mutation run Infection loads the mutant through a `file://` wrapper of
+// its own. To that wrapper a path that is_readable() refuses is not there: a
+// file or directory with mode 000, a link without a target. Tests that need
+// such a path would fail for every mutant, and each failure counts as a kill.
+// So load all of src/ now, the mutant with it, and give the tests PHP's own
+// `file://` back.
+if (class_exists(\Infection\StreamWrapper\IncludeInterceptor::class, false)) {
+    $src = \dirname(__DIR__) . '/src';
+    foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($src, \FilesystemIterator::SKIP_DOTS)) as $file) {
+        // PSR-4: the class name is the path below src/ without `.php`.
+        class_exists('IDCT\\Networking\\Ssh\\' . str_replace('/', '\\', substr($file->getPathname(), \strlen($src) + 1, -4)));
+    }
+    \Infection\StreamWrapper\IncludeInterceptor::disable();
+}
+
 $scratch = \dirname(__DIR__) . '/scratch';
 if (! is_dir($scratch) && ! @mkdir($scratch, 0o755, true) && ! is_dir($scratch)) {
     throw new \RuntimeException("Could not create scratch directory at {$scratch}");
