@@ -187,6 +187,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private int $callsRunning = 0;
 
     /**
+     * How many times {@see close()} was called. A call that has no session
+     * at that moment, because it is about to open one, sees by it that the
+     * client was closed.
+     */
+    private int $closes = 0;
+
+    /**
      * Sessions {@see close()} has dropped and that are still to be ended,
      * each with the log scope it had.
      *
@@ -522,7 +529,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         $this->log('info', 'SSH connect attempt', ['mode' => $credentials->getMode()->name]);
 
-        $this->retry('connect', static fn(): true => true, connect: true);
+        $this->retry('connect', $this->requireSftp(...), connect: true);
 
         return $this;
     }
@@ -532,15 +539,28 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * each reconnect. Reads its inputs from the stored connect-args
      * properties, so a reconnect needs no arguments, and assigns $sshSession
      * + $sftp on the instance.
+     *
+     * A {@see close()} meanwhile, from a signal handler, finds no session to
+     * drop. The one opened here is then ended and not assigned: the client
+     * is closed, or on the session of a connect() that came after the close().
+     *
+     * @param int $closes what {@see SftpClient::$closes} was when the session became due
      */
-    private function doConnect(): void
+    private function doConnect(int $closes): void
     {
-        // Read the connection scope into locals up-front; the public connect()
+        // Read the connection scope into locals up-front: a connect() in a
+        // signal handler replaces it, and a host key must not be checked with
+        // the pin or the known_hosts file of another server. The public connect()
         // always sets these before retry() can get here, but we use defensive
         // throws (rather than assert()) so PHPStan can narrow the types.
         $credentials = $this->credentials;
         $host = $this->host;
         $port = $this->port;
+        $expectedFingerprint = $this->expectedFingerprint;
+        $fingerprintFlags = $this->fingerprintFlags;
+        $fingerprintEncoding = $this->fingerprintEncoding;
+        $knownHostsFile = $this->knownHostsFile;
+        $onUnknownHost = $this->onUnknownHost;
         if ($credentials === null || $host === null || $port === null) {
             throw new ConfigurationException('doConnect() called without a prepared connection scope; this is an internal invariant violation.');
         }
@@ -562,9 +582,15 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
             throw new ConnectionException(\sprintf('Could not connect to %s:%d.', $host, $port));
         }
+        if ($closes !== $this->closes) {
+            // Before the host key check and the login: neither is due any more.
+            $this->ssh2->disconnect($session);
 
-        if ($this->expectedFingerprint !== null) {
-            $actual = $this->ssh2->fingerprint($session, $this->fingerprintFlags);
+            return;
+        }
+
+        if ($expectedFingerprint !== null) {
+            $actual = $this->ssh2->fingerprint($session, $fingerprintFlags);
             if ($actual === false) {
                 $this->ssh2->disconnect($session);
                 $this->log('error', 'Host key fingerprint unreadable');
@@ -576,14 +602,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 ));
             }
             // ext-ssh2 writes hex in upper case; raw digests compare as bytes.
-            $raw = $this->fingerprintEncoding === FingerprintEncoding::Raw;
+            $raw = $fingerprintEncoding === FingerprintEncoding::Raw;
             if (! $raw) {
                 $actual = strtolower($actual);
             }
-            if (! hash_equals($this->expectedFingerprint, $actual)) {
+            if (! hash_equals($expectedFingerprint, $actual)) {
                 $this->ssh2->disconnect($session);
                 // Only hex reaches the log and the message: a raw digest is binary.
-                $expectedHex = $raw ? bin2hex($this->expectedFingerprint) : $this->expectedFingerprint;
+                $expectedHex = $raw ? bin2hex($expectedFingerprint) : $expectedFingerprint;
                 $actualHex = $raw ? bin2hex($actual) : $actual;
                 $this->log('error', 'Host key fingerprint mismatch', [
                     'expected' => $expectedHex,
@@ -600,8 +626,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
         }
 
-        if ($this->knownHostsFile !== null) {
-            $this->verifyAgainstKnownHosts($session, $host, $port);
+        if ($knownHostsFile !== null) {
+            $this->verifyAgainstKnownHosts($session, $host, $port, $knownHostsFile, $onUnknownHost);
         }
 
         $this->authorize($session, $credentials);
@@ -614,10 +640,18 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             throw new ConnectionException('Could not initialise SFTP subsystem.');
         }
 
-        $this->sshSession = $session;
-        $this->sftp = $sftp;
-        $this->loginDirectory = null;
-        $this->log('info', 'SSH connect ok');
+        // In this order: PHP runs a signal handler at a jump or a call, and
+        // there is none between the comparison and the assignments.
+        if ($closes === $this->closes) {
+            $this->sshSession = $session;
+            $this->sftp = $sftp;
+            $this->loginDirectory = null;
+            $this->log('info', 'SSH connect ok');
+
+            return;
+        }
+
+        $this->ssh2->disconnect($session);
     }
 
     /**
@@ -692,6 +726,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** {@inheritDoc} */
     public function close(): self
     {
+        ++$this->closes;
         $session = $this->sshSession;
         if ($session === null) {
             return $this;
@@ -3061,7 +3096,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * $operation. A session is due at the first attempt of `connect()`, and
      * after an attempt that left the session dead. It stays due until
      * doConnect() has opened it, so a failed reconnect is a failed attempt
-     * like any other.
+     * like any other, or until {@see close()} was called: $operation then
+     * runs on what the client has. That is no session, which ends the call,
+     * or the one of a connect() that came after the close().
      *
      * Decision flow after a failed attempt:
      * - If the exception is classified as never-retry (auth, config, path
@@ -3078,7 +3115,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      *   run again (the caller's stream moved and cannot seek back);
      *   propagate the most recent exception, as when the policy gives up.
      * - If ping() reports the session dead, drop it: a new one is due.
-     * - Sleep, then make the next attempt.
+     * - Sleep, unless close() was called, then make the next attempt.
      *
      * A call that ends on a failed reconnect leaves the client without a
      * session until `connect()` is called.
@@ -3097,20 +3134,24 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         bool $connect,
     ): mixed {
         $attempt = 0;
+        $closes = $this->closes;
         while (true) {
             try {
-                if ($connect) {
-                    $this->doConnect();
-                    // Only now: a connect that threw is still due.
-                    $connect = false;
+                if ($connect && $closes === $this->closes) {
+                    $this->doConnect($closes);
                 }
+                // Only now: a connect that threw is still due.
+                $connect = false;
 
                 return $operation();
             } catch (SshException $e) {
                 if (! RetryClassifier::isRetryable($e)) {
                     throw $e;
                 }
-                if ($this->sshSession === null && ! $connect) {
+                $connect = $connect && $closes === $this->closes;
+                $closes = $this->closes;
+                $session = $this->sshSession;
+                if ($session === null && ! $connect) {
                     throw $e;
                 }
                 $attempt++;
@@ -3132,15 +3173,18 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
                 // Lazy reconnect: the next attempt opens the new session, after
                 // the delay. A server that is away needs that time to come back.
-                if (! $connect && ! $this->ping()) {
-                    $this->log('warning', 'session looks dead, reconnecting');
+                // Not a session that a signal handler has opened meanwhile.
+                if (! $connect && ! $this->ping() && $session === $this->sshSession) {
                     $this->sftp = null;
                     $this->sshSession = null;
                     $connect = true;
+                    $this->log('warning', 'session looks dead, reconnecting');
                 }
 
                 // $delayMs is > 0 here (the === 0 branch above returned).
-                usleep($delayMs * 1000);
+                if ($closes === $this->closes) {
+                    usleep($delayMs * 1000);
+                }
             }
         }
     }
@@ -3234,23 +3278,24 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /**
      * Thin wrapper around {@see HostKeyVerifier::verify()}. The verifier
      * decides Trusted / TofuAppended / throws; the client owns logging
-     * and session cleanup. Caller-side gate (`knownHostsFile !== null`)
-     * is enforced in {@see doConnect()}, so `$this->knownHostsFile` is
-     * non-null here.
+     * and session cleanup.
      *
      * @param resource $session
      */
-    private function verifyAgainstKnownHosts(mixed $session, string $host, int $port): void
-    {
-        $file = (string) $this->knownHostsFile;
-
+    private function verifyAgainstKnownHosts(
+        mixed $session,
+        string $host,
+        int $port,
+        string $file,
+        UnknownHostPolicy $onUnknownHost,
+    ): void {
         try {
             $result = HostKeyVerifier::verify(
                 $session,
                 $host,
                 $port,
                 $file,
-                $this->onUnknownHost,
+                $onUnknownHost,
                 $this->ssh2,
             );
         } catch (ConnectionException $e) {

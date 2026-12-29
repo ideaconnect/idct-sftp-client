@@ -661,7 +661,8 @@ The retry helper:
    delays of the policy to come back. A rejected login or a refused host
    key at a reconnect ends the call at once. A call that ends on a
    failed reconnect leaves the client without a session until you call
-   `connect()` again.
+   `connect()` again. A `close()` in a signal handler during the delay or
+   the reconnect ends the call at once.
 5. Seeks the caller's stream of `uploadStream()` / `downloadStream()`
    back to where it was when the call began before each retry, and
    does not retry a stream that cannot seek back once the failed

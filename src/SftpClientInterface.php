@@ -226,7 +226,8 @@ interface SftpClientInterface
      *     an algorithm the loaded ext-ssh2 cannot compute
      * @throws HostKeyVerificationException fingerprint mismatch, known-hosts mismatch,
      *     unknown host under Reject policy (a ConnectionException that is never retried)
-     * @throws ConnectionException tcp/handshake failure, unreadable host key, no SFTP subsystem
+     * @throws ConnectionException tcp/handshake failure, unreadable host key, no SFTP subsystem,
+     *     a signal handler closed the client
      * @throws AuthenticationException auth rejected
      */
     public function connect(
@@ -263,6 +264,12 @@ interface SftpClientInterface
      * rename(), fileExists(), stat(), makeDirectory(), removeDirectory() and
      * ping() finish once their first request is out. The session ends after
      * the call.
+     *
+     * The same holds while {@see connect()} opens a session or waits for its
+     * next attempt, and while a call waits to reconnect after its session
+     * dropped: it makes no further attempt and throws
+     * {@see ConnectionException}. When the handler also connects again, the
+     * call goes on over that session.
      */
     public function close(): self;
 
