@@ -22,10 +22,11 @@ declare(strict_types=1);
 require __DIR__ . '/../vendor/autoload.php';
 
 // In a mutation run Infection loads the mutant through a `file://` wrapper of
-// its own. To that wrapper a path that is_readable() refuses is not there: a
-// file or directory with mode 000, a link without a target. Tests that need
-// such a path would fail for every mutant, and each failure counts as a kill.
-// So load all of src/ now, the mutant with it, and give the tests PHP's own
+// its own. To that wrapper a path that is_readable() refuses is not there (a
+// file or directory with mode 000, a link without a target), and under it
+// proc_open() cannot open a file as a process's output. Tests that need one of
+// these would fail for every mutant, and each failure counts as a kill. So
+// load all of src/ now, the mutant with it, and give the tests PHP's own
 // `file://` back.
 if (class_exists(\Infection\StreamWrapper\IncludeInterceptor::class, false)) {
     $src = \dirname(__DIR__) . '/src';

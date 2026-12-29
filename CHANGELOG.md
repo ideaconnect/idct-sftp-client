@@ -686,6 +686,17 @@
   `controlGarbageCollector`, so PHPUnit switches PHP's automatic
   collection off and collects between tests, after every 100th (#93).
 
+* The mutation job no longer counts mutants as killed that no test
+  noticed. Infection loads a mutant through a `file://` wrapper of its
+  own, which hides paths without read permission and links without a
+  target, and under which `proc_open()` cannot open a file as a
+  process's output. Ten tests need one of these, so they failed for
+  every mutant, and about 145 mutants passed as killed.
+  `tests/bootstrap.php` now loads `src/` through that wrapper and then
+  gives the tests PHP's own back. `KnownHostsFile` and `StreamCopier`
+  got the tests that were missing. The score was 96 % and is 87 % now,
+  so the gates in `infection.json5` go from 93 / 94 to 85 / 86 (#109).
+
 ### Documentation
 
 * `CONTRIBUTING.md`'s changelog rule names a heading for each kind of
