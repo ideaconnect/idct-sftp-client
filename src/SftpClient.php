@@ -1721,6 +1721,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * does not change it. The exception to that: a session that dropped at
      * the first rename is a {@see ConnectionException}, which is retried.
      *
+     * A drop at a later rename stays a {@see TransferException}, because a
+     * retry would hide the backup's path from the caller. Its message names
+     * both places, because the server may have made that rename or not.
+     *
      * @param bool $mayReplace whether an entry at the destination may be replaced
      * @return bool true when the partial is at `$finalPath`; false when the
      *        first rename was refused, something is at the destination and
@@ -1755,8 +1759,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         }
 
         $backupPath = StreamCopier::partialPath($finalPath, 'backup-' . bin2hex(random_bytes(4)));
+        // Holds whichever rename was lost, and whether the server made it or not.
+        $dropped = $failure . '; the session dropped while the existing file was being replaced. If ' . $backupPath
+            . ' exists it is the original, and a file at ' . $finalPath . ' is the new one;'
+            . ' otherwise the original is at ' . $finalPath;
         if (! $this->ssh2->sftpRename($sftp, $finalPath, $backupPath)) {
-            throw new TransferException($failure . '; moving the existing file aside failed too, nothing was replaced');
+            throw new TransferException($this->answers($sftp)
+                ? $failure . '; moving the existing file aside failed too, nothing was replaced'
+                : $dropped);
         }
 
         if (! $this->ssh2->sftpRename($sftp, $partialPath, $finalPath)) {
@@ -1764,15 +1774,19 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 throw new TransferException($failure . ' after the existing file was moved aside; the original was restored');
             }
 
-            throw new TransferException(
-                $failure . ' after the existing file was moved aside, and moving it back failed too;'
-                . ' the original is at ' . $backupPath,
-            );
+            // Asked only after the move back failed: a server that refuses
+            // REALPATH reads as dropped and can still move the file back.
+            throw new TransferException($this->answers($sftp)
+                ? $failure . ' after the existing file was moved aside, and moving it back failed too;'
+                    . ' the original is at ' . $backupPath
+                : $dropped);
         }
 
         try {
             $removed = $this->ssh2->sftpUnlink($sftp, $backupPath);
-            $reason = 'the server refused to delete it';
+            $reason = $removed || $this->answers($sftp)
+                ? 'the server refused to delete it'
+                : 'the session dropped before the server answered';
         } catch (\Throwable $e) {
             $removed = false;
             $reason = $e->getMessage();
@@ -2879,17 +2893,27 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     }
 
     /**
-     * Tells a dead session from a server that answered "no" after a remote
-     * call failed: ext-ssh2 returns the same false for both.
+     * Whether the server still answers over `$sftp`.
      *
      * Asks for the login directory, which every session has. Not
      * {@see ping()}: it stats `/`, which a healthy server may deny.
+     *
+     * @param resource $sftp
+     */
+    private function answers(mixed $sftp): bool
+    {
+        return $this->ssh2->sftpRealpath($sftp, '.') !== false;
+    }
+
+    /**
+     * Tells a dead session from a server that answered "no" after a remote
+     * call failed: ext-ssh2 returns the same false for both.
      *
      * @throws ConnectionException the session is dead, or there is none
      */
     private function assertSessionAlive(): void
     {
-        if ($this->ssh2->sftpRealpath($this->requireSftp(), '.') === false) {
+        if (! $this->answers($this->requireSftp())) {
             throw new ConnectionException('The SSH session dropped: the server no longer answers SFTP requests.');
         }
     }
