@@ -148,6 +148,9 @@ final class DeadSessionTest extends TestCase
 
     private ?\Throwable $deleteThrows = null;
 
+    /** @var list<array{string, string}> every rename the client asked for */
+    private array $renames = [];
+
     private CapturingLogger $logger;
 
     protected function setUp(): void
@@ -216,6 +219,7 @@ final class DeadSessionTest extends TestCase
             return $this->fixture->sftpStat($p);
         });
         $this->ssh2->method('sftpRename')->willReturnCallback(function (object $h, string $from, string $to): bool {
+            $this->renames[] = [$from, $to];
             if (! $this->answers($h, 'sftpRename', $from)) {
                 return false;
             }
@@ -2437,6 +2441,136 @@ final class DeadSessionTest extends TestCase
         $this->assertOnePartialLeftAndLogged('the adapter broke');
     }
 
+    // ─── a drop while an existing file is replaced (#106) ─────────────
+
+    /**
+     * Each drop after the first rename: the request it comes at, then what
+     * the destination and the backup hold after it. false is no file.
+     *
+     * @return iterable<string, array{string, string, int, string|false, string|false}>
+     */
+    public static function dropsInAReplace(): iterable
+    {
+        $drops = [
+            'second rename, before the request' => ['sftpRename', 2, 'old', false],
+            'second rename, answer lost' => ['sftpRenameAnswer', 2, false, 'old'],
+            'third rename, before the request' => ['sftpRename', 3, false, 'old'],
+            'third rename, answer lost' => ['sftpRenameAnswer', 3, 'payload', 'old'],
+            'moving it back, before the request' => ['sftpRename', 4, false, 'old'],
+            'moving it back, answer lost' => ['sftpRenameAnswer', 4, 'old', false],
+        ];
+        foreach (['upload', 'uploadStream', 'resumeUpload', 'uploadDirectory'] as $method) {
+            foreach ($drops as $drop => $row) {
+                yield $method . '(), ' . $drop => [$method, ...$row];
+            }
+        }
+    }
+
+    #[DataProvider('dropsInAReplace')]
+    public function testADropInAReplaceSaysWhereTheOldFileCanBe(
+        string $method,
+        string $request,
+        int $nth,
+        string|false $atTheDestination,
+        string|false $inTheBackup,
+    ): void {
+        $this->plantFileToReplace();
+        $this->dropInAReplace($request, $nth);
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+
+        try {
+            $this->send($client, $method);
+            self::fail('expected TransferException');
+        } catch (TransferException $e) {
+            $message = $e->getMessage();
+        }
+
+        [[$partial], [, $backup]] = $this->renames;
+        self::assertSame(
+            'Could not move the upload into place at /dst/a.txt: rename of partial ' . $partial . ' failed'
+            . '; the session dropped while the existing file was being replaced. If ' . $backup . ' exists'
+            . ' it is the original, and a file at /dst/a.txt is the new one; otherwise the original is at /dst/a.txt',
+            $message,
+        );
+        self::assertSame($atTheDestination, $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame($inTheBackup, $this->fixture->readRemote($backup));
+        self::assertSame([], $policy->asked);
+        self::assertSame(1, $this->sessions);
+    }
+
+    public function testUploadDirectoryBestEffortNamesTheBackupInItsFailure(): void
+    {
+        $this->plantFileToReplace();
+        $this->dropAtCall('sftpRenameAnswer', 2);
+
+        $result = $this->client()->uploadDirectory($this->source(), '/dst', bestEffort: true);
+
+        self::assertCount(1, $result->failures);
+        self::assertStringContainsString($this->renames[1][1], $result->failures[0]->reason);
+    }
+
+    public function testADropAtTheDeleteOfTheBackupIsSaidInTheWarning(): void
+    {
+        $this->plantFileToReplace();
+        $this->dropAtCall('sftpUnlink');
+
+        $this->send($this->client(), 'upload');
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame(
+            [['SFTP backup cleanup failed', $this->renames[1][1], 'the session dropped before the server answered']],
+            array_map(
+                static fn(array $r): array => [$r['message'], $r['context']['backup'], $r['context']['reason']],
+                $this->logger->at('warning'),
+            ),
+        );
+    }
+
+    public function testAReplaceThatWorksDoesNotAskWhetherTheServerAnswers(): void
+    {
+        $this->plantFileToReplace();
+        $client = $this->client();
+        $asked = 0;
+        FakeSftpStreamWrapper::$beforeCall = static function (string $made) use (&$asked): void {
+            $asked += $made === 'sftpRealpath' ? 1 : 0;
+        };
+
+        $this->send($client, 'upload');
+
+        self::assertSame('payload', $this->fixture->readRemote('/dst/a.txt'));
+        self::assertSame(0, $asked);
+    }
+
+    /** {@see plantPayload()}, with a file at the destination. */
+    private function plantFileToReplace(): void
+    {
+        $this->plantPayload();
+        $this->fixture->writeRemote('/dst/a.txt', 'old');
+    }
+
+    /**
+     * Ends the session at the `$nth` `$request`. A fourth rename, the one
+     * that moves the old file back, follows only a refused third one: for it
+     * another file is at the destination during the third.
+     */
+    private function dropInAReplace(string $request, int $nth): void
+    {
+        $seen = [];
+        FakeSftpStreamWrapper::$beforeCall = function (string $made) use ($request, $nth, &$seen): void {
+            $seen[$made] = ($seen[$made] ?? 0) + 1;
+            if ($nth === 4 && $made === 'sftpRename' && $seen[$made] === 3) {
+                $this->fixture->writeRemote('/dst/a.txt', 'another file');
+            }
+            if ($nth === 4 && $made === 'sftpRename' && $seen[$made] === 4) {
+                unlink($this->fixture->rootDir . '/dst/a.txt');
+            }
+            if ($made === $request && $seen[$made] === $nth) {
+                $this->dropSession();
+            }
+        };
+    }
+
     // ─── the fake server ──────────────────────────────────────────────
 
     private function client(?RetryPolicyInterface $policy = null): SftpClient
@@ -2627,6 +2761,11 @@ final class DeadSessionTest extends TestCase
         }
         if ($method === 'upload') {
             $client->upload($source, $target, $progress);
+
+            return;
+        }
+        if ($method === 'resumeUpload') {
+            $client->resumeUpload($source, $target, progress: $progress);
 
             return;
         }

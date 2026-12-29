@@ -89,6 +89,8 @@ final class AtomicReplaceTest extends TestCase
     /** bytes the double adds to every size it reports */
     private int $sizeError = 0;
 
+    private bool $serverRefusesRealpath = false;
+
     protected function setUp(): void
     {
         $this->fixture = new SftpFixture();
@@ -96,7 +98,10 @@ final class AtomicReplaceTest extends TestCase
         $this->ssh2->method('connect')->willReturn(new \stdClass());
         $this->ssh2->method('authPassword')->willReturn(true);
         $this->ssh2->method('sftp')->willReturn(new \stdClass());
-        $this->ssh2->method('sftpRealpath')->willReturn('/'); // the session is alive
+        // '/' says that the session is alive.
+        $this->ssh2->method('sftpRealpath')->willReturnCallback(
+            fn(): string|false => $this->serverRefusesRealpath ? false : '/',
+        );
         $this->ssh2->method('sftpStreamUri')->willReturnCallback(
             static fn(mixed $h, string $p): string => 'ssh2.sftp://1/' . ltrim($p, '/'),
         );
@@ -293,6 +298,47 @@ final class AtomicReplaceTest extends TestCase
         self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
         self::assertSame($this->leftAfterAFailure($method, 'NEW-CONTENT'), $this->hiddenEntries());
         self::assertSame(1, $this->attempts($progress));
+    }
+
+    // ─── a refusal stays a refusal (#106) ──────────────────────────────
+
+    #[DataProvider('uploadMethods')]
+    public function testCloseDuringARefusedMoveAsideDoesNotMakeItADrop(string $method): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $client = $this->client();
+        $this->closeAndRefuse(2, $client);
+
+        $error = $this->sendExpectingFailure($method, 'NEW-CONTENT', new RecordingProgressListener(), $client);
+
+        self::assertStringContainsString('nothing was replaced', $error->getMessage());
+        self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
+    }
+
+    #[DataProvider('uploadMethods')]
+    public function testCloseDuringARefusedRenameIntoPlaceStillRestoresTheOriginal(string $method): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $client = $this->client();
+        $this->closeAndRefuse(3, $client);
+
+        $error = $this->sendExpectingFailure($method, 'NEW-CONTENT', new RecordingProgressListener(), $client);
+
+        self::assertStringContainsString('the original was restored', $error->getMessage());
+        self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
+    }
+
+    public function testRestoresTheOriginalOnAServerThatRefusesRealpath(): void
+    {
+        $this->fixture->writeRemote(self::FINAL, 'OLD');
+        $this->refuse(self::PARTIAL, self::FINAL);
+        $client = $this->client();
+        $this->serverRefusesRealpath = true;
+
+        $error = $this->sendExpectingFailure('upload', 'NEW-CONTENT', new RecordingProgressListener(), $client);
+
+        self::assertStringContainsString('the original was restored', $error->getMessage());
+        self::assertSame('OLD', $this->fixture->readRemote(self::FINAL));
     }
 
     /**
@@ -1005,6 +1051,23 @@ final class AtomicReplaceTest extends TestCase
     {
         $this->refusals[] = static fn(string $from, string $to): bool => $to === $target
             && preg_match($source, $from) === 1;
+    }
+
+    /**
+     * The `$nth` rename is refused, and a signal handler calls close() while
+     * it is under way: the client has no session left to ask, but the handle
+     * the rename went over still answers.
+     */
+    private function closeAndRefuse(int $nth, SftpClient $client): void
+    {
+        $this->refusals[] = function () use ($nth, $client): bool {
+            if (\count($this->renames) !== $nth) {
+                return false;
+            }
+            $client->close();
+
+            return true;
+        };
     }
 
     /**
