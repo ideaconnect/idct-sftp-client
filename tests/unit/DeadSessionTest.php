@@ -25,6 +25,10 @@ use IDCT\Networking\Ssh\Exception\RemoteFilesystemException;
 use IDCT\Networking\Ssh\Exception\SshException;
 use IDCT\Networking\Ssh\Exception\TransferException;
 use IDCT\Networking\Ssh\HostKey\FingerprintAlgorithm;
+use IDCT\Networking\Ssh\KnownHosts\HostKeyVerification;
+use IDCT\Networking\Ssh\KnownHosts\HostKeyVerifier;
+use IDCT\Networking\Ssh\KnownHosts\KnownHostsFile;
+use IDCT\Networking\Ssh\KnownHosts\UnknownHostPolicy;
 use IDCT\Networking\Ssh\Progress\ProgressListenerInterface;
 use IDCT\Networking\Ssh\Retry\ExponentialBackoffRetryPolicy;
 use IDCT\Networking\Ssh\Retry\NoRetryPolicy;
@@ -80,6 +84,9 @@ use PHPUnit\Framework\TestCase;
 #[UsesClass(SshException::class)]
 #[UsesClass(TransferException::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Path\PathValidator::class)]
+#[UsesClass(HostKeyVerification::class)]
+#[UsesClass(HostKeyVerifier::class)]
+#[UsesClass(KnownHostsFile::class)]
 final class DeadSessionTest extends TestCase
 {
     /** Remote path below /tree => contents; every file has a size of its own. */
@@ -1862,26 +1869,39 @@ final class DeadSessionTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{?string, ?string}> the pin of the call and the one of the handler
+     * @return iterable<string, array{string, ?string, ?string, list<string>}> the moment, the pin of the call, the
+     *         pin of the handler, and the logins on the first server after the drop
      */
     public static function pinsOfTwoServers(): iterable
     {
         [$first, $other] = [str_repeat('a', 40), str_repeat('b', 40)];
-        yield 'the call has a pin' => [$first, null];
-        yield 'the handler has a pin' => [null, $other];
+        yield 'the call has a pin, its connect() is done' => ['connect() is done', $first, null, []];
+        yield 'the handler has a pin, connect() is done' => ['connect() is done', null, $other, []];
+        // Its own key is the right one, so this login gives nothing away.
+        $login = ['alice@example.com:22'];
+        yield 'the call has a pin, its key is read' => ['the host key is read', $first, null, $login];
+        yield 'both have a pin, the key of the call is read' => ['the host key is read', $first, $other, $login];
     }
 
     /**
      * The handler connects to another server while the call opens a session
      * to its own: neither is checked with the pin of the other.
+     *
+     * @param list<string> $loginsAfterTheDrop
      */
     #[DataProvider('pinsOfTwoServers')]
-    public function testAConnectToAnotherServerDoesNotMixTheHostKeys(?string $pin, ?string $otherPin): void
-    {
+    public function testAConnectToAnotherServerDoesNotMixTheHostKeys(
+        string $moment,
+        ?string $pin,
+        ?string $otherPin,
+        array $loginsAfterTheDrop,
+    ): void {
         $this->ssh2->method('fingerprintFlags')->willReturn(1);
-        $this->ssh2->method('fingerprint')->willReturnCallback(
-            static fn(object $session): string => str_repeat($session->address === 'example.com:22' ? 'a' : 'b', 40),
-        );
+        $this->ssh2->method('fingerprint')->willReturnCallback(function (object $session): string {
+            $this->moment('the host key is read');
+
+            return str_repeat($session->address === 'example.com:22' ? 'a' : 'b', 40);
+        });
         $client = new SftpClient(false, $this->ssh2, $this->countingPolicy());
         $client->setCredentials(Credentials::withPassword('alice', 'secret'));
         $connect = static fn(string $host, ?string $pin): SftpClient => $client
@@ -1889,12 +1909,55 @@ final class DeadSessionTest extends TestCase
         $connect('example.com', $pin);
         $this->dropSession();
         $this->logins = [];
-        $this->atMoment('connect() is done', static fn(): SftpClient => $connect('other.example.com', $otherPin));
+        $this->atMoment($moment, static fn(): SftpClient => $connect('other.example.com', $otherPin));
 
         $this->transferWhole($client, 'upload()');
 
-        self::assertSame(['alice@other.example.com:22'], $this->logins);
+        self::assertSame(['alice@other.example.com:22', ...$loginsAfterTheDrop], $this->logins);
         self::assertSame(['other.example.com:22'], $this->openSessions());
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}> the host in the `known_hosts` file, and whether the handler's
+     *         connect() uses that file and trusts an unknown host, or uses none
+     */
+    public static function knownHostsOfTwoServers(): iterable
+    {
+        yield 'the key is another one, the handler has no file' => ['example.com', false];
+        yield 'the host is unknown, the handler trusts one like that' => ['third.example.com', true];
+    }
+
+    /** The same with the `known_hosts` file: the first server is refused, and gets no login. */
+    #[DataProvider('knownHostsOfTwoServers')]
+    public function testAConnectToAnotherServerDoesNotSwitchTheKnownHostsCheckOff(string $known, bool $trusts): void
+    {
+        $knownHosts = $this->fixture->rootDir . '/known_hosts';
+        file_put_contents($knownHosts, $known . ' sha1-fpr ' . str_repeat('c', 40) . "\n");
+        $this->ssh2->method('fingerprintFlags')->willReturn(1);
+        $this->ssh2->method('fingerprint')->willReturnCallback(function (): string {
+            $this->moment('the host key is read');
+
+            return str_repeat('a', 40);
+        });
+        $client = new SftpClient(false, $this->ssh2, $this->countingPolicy());
+        $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+        $this->atMoment('the host key is read', static fn(): SftpClient => $client->connect(
+            'other.example.com',
+            knownHostsFile: $trusts ? $knownHosts : null,
+            onUnknownHost: $trusts ? UnknownHostPolicy::TrustOnFirstUse : UnknownHostPolicy::Reject,
+        ));
+
+        try {
+            $client->connect(
+                'example.com',
+                expectedFingerprint: str_repeat('a', 40),
+                fingerprintAlgorithm: FingerprintAlgorithm::Sha1,
+                knownHostsFile: $knownHosts,
+            );
+            self::fail('expected HostKeyVerificationException');
+        } catch (HostKeyVerificationException) {
+            self::assertSame(['alice@other.example.com:22'], $this->logins);
+        }
     }
 
     /** A close() and a connect() take only the reconnect that was due then, not the one of a later drop. */

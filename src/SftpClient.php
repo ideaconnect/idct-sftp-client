@@ -548,12 +548,19 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function doConnect(int $closes): void
     {
-        // Read the connection scope into locals up-front; the public connect()
+        // Read the connection scope into locals up-front: a connect() in a
+        // signal handler replaces it, and a host key must not be checked with
+        // the pin or the known_hosts file of another server. The public connect()
         // always sets these before retry() can get here, but we use defensive
         // throws (rather than assert()) so PHPStan can narrow the types.
         $credentials = $this->credentials;
         $host = $this->host;
         $port = $this->port;
+        $expectedFingerprint = $this->expectedFingerprint;
+        $fingerprintFlags = $this->fingerprintFlags;
+        $fingerprintEncoding = $this->fingerprintEncoding;
+        $knownHostsFile = $this->knownHostsFile;
+        $onUnknownHost = $this->onUnknownHost;
         if ($credentials === null || $host === null || $port === null) {
             throw new ConfigurationException('doConnect() called without a prepared connection scope; this is an internal invariant violation.');
         }
@@ -582,8 +589,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             return;
         }
 
-        if ($this->expectedFingerprint !== null) {
-            $actual = $this->ssh2->fingerprint($session, $this->fingerprintFlags);
+        if ($expectedFingerprint !== null) {
+            $actual = $this->ssh2->fingerprint($session, $fingerprintFlags);
             if ($actual === false) {
                 $this->ssh2->disconnect($session);
                 $this->log('error', 'Host key fingerprint unreadable');
@@ -595,14 +602,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 ));
             }
             // ext-ssh2 writes hex in upper case; raw digests compare as bytes.
-            $raw = $this->fingerprintEncoding === FingerprintEncoding::Raw;
+            $raw = $fingerprintEncoding === FingerprintEncoding::Raw;
             if (! $raw) {
                 $actual = strtolower($actual);
             }
-            if (! hash_equals($this->expectedFingerprint, $actual)) {
+            if (! hash_equals($expectedFingerprint, $actual)) {
                 $this->ssh2->disconnect($session);
                 // Only hex reaches the log and the message: a raw digest is binary.
-                $expectedHex = $raw ? bin2hex($this->expectedFingerprint) : $this->expectedFingerprint;
+                $expectedHex = $raw ? bin2hex($expectedFingerprint) : $expectedFingerprint;
                 $actualHex = $raw ? bin2hex($actual) : $actual;
                 $this->log('error', 'Host key fingerprint mismatch', [
                     'expected' => $expectedHex,
@@ -619,8 +626,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
         }
 
-        if ($this->knownHostsFile !== null) {
-            $this->verifyAgainstKnownHosts($session, $host, $port);
+        if ($knownHostsFile !== null) {
+            $this->verifyAgainstKnownHosts($session, $host, $port, $knownHostsFile, $onUnknownHost);
         }
 
         $this->authorize($session, $credentials);
@@ -3271,23 +3278,24 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /**
      * Thin wrapper around {@see HostKeyVerifier::verify()}. The verifier
      * decides Trusted / TofuAppended / throws; the client owns logging
-     * and session cleanup. Caller-side gate (`knownHostsFile !== null`)
-     * is enforced in {@see doConnect()}, so `$this->knownHostsFile` is
-     * non-null here.
+     * and session cleanup.
      *
      * @param resource $session
      */
-    private function verifyAgainstKnownHosts(mixed $session, string $host, int $port): void
-    {
-        $file = (string) $this->knownHostsFile;
-
+    private function verifyAgainstKnownHosts(
+        mixed $session,
+        string $host,
+        int $port,
+        string $file,
+        UnknownHostPolicy $onUnknownHost,
+    ): void {
         try {
             $result = HostKeyVerifier::verify(
                 $session,
                 $host,
                 $port,
                 $file,
-                $this->onUnknownHost,
+                $onUnknownHost,
                 $this->ssh2,
             );
         } catch (ConnectionException $e) {

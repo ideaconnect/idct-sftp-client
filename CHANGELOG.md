@@ -612,6 +612,10 @@
     defaults.
   - After a `close()` and a `connect()` in one handler the call goes on
     over the new session. It could open another one in its place.
+  - A `connect()` to another server in a handler no longer changes how the
+    host key of the first one is checked. The first server's key could be
+    compared with the second one's pin, or not be checked at all before
+    the login.
 
 ### Testing & CI
 
