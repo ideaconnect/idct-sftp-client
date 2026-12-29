@@ -19,7 +19,8 @@ final readonly class UploadResult
 {
     /**
      * @param int<0, max> $filesTransferred
-     * @param int<0, max> $bytesTransferred
+     * @param int<0, max> $bytesTransferred the bytes sent for those files, whatever happened to the
+     *        local files afterwards
      * @param list<string> $skipped LOCAL paths the iteration intentionally bypassed.
      * @param list<DirectoryFailure> $failures Per-entry failures, populated only in best-effort mode.
      */

@@ -810,7 +810,7 @@ All errors are typed exceptions extending `IDCT\Networking\Ssh\Exception\SshExce
 
 | Exception                    | When                                          |
 |------------------------------|-----------------------------------------------|
-| `ConfigurationException`     | Missing credentials, bad mode, invalid key path, a fingerprint pin of the wrong shape or one the loaded ext-ssh2 cannot compute |
+| `ConfigurationException`     | Missing credentials, bad mode, invalid key path, a fingerprint pin of the wrong shape or one the loaded ext-ssh2 cannot compute, a local directory that `uploadDirectory()` cannot read |
 | `ConnectionException`        | TCP/handshake failure, unreadable host key, no SFTP session yet, login directory not reported, dropped session that was not restored |
 | `HostKeyVerificationException` | The server's host key was refused: fingerprint mismatch, `known_hosts` mismatch, unknown host under `UnknownHostPolicy::Reject` (extends `ConnectionException`) |
 | `AuthenticationException`    | `ssh2_auth_*` rejected the credentials        |

@@ -583,7 +583,9 @@ interface SftpClientInterface
      *        whole operation. Default `false` matches the historical
      *        "abort on first failure" behaviour.
      *
-     * @throws ConfigurationException missing local dir or invalid remote path
+     * @throws ConfigurationException invalid remote path, or a local directory that is missing or
+     *     cannot be read. With `$bestEffort`, only `$localDir` itself: a subdirectory that
+     *     cannot be read is recorded in {@see UploadResult::$failures}.
      * @throws TransferException per-file failure (when `$bestEffort` is false)
      * @throws RemoteFilesystemException mkdir failed, or `Fail`-policy conflict
      * @throws ConnectionException the session dropped and was not restored. With
