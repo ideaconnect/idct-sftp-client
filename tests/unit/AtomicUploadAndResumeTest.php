@@ -573,6 +573,14 @@ final class AtomicUploadAndResumeTest extends TestCase
         $client->resumeUpload($local, '/uploads/dest.bin');
     }
 
+    public function testPartialPathForAFileInTheRootDirectoryHasOneSlash(): void
+    {
+        self::assertSame(
+            '/.report.csv.partial-1',
+            \IDCT\Networking\Ssh\Transfer\StreamCopier::partialPath('/report.csv', 'partial-1'),
+        );
+    }
+
     public function testResumeUploadPartialPathForBasenameOnly(): void
     {
         // Exercises partialPath()'s `dir === '.'` branch — when the remote
