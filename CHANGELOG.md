@@ -694,8 +694,8 @@
   every mutant, and about 145 mutants passed as killed.
   `tests/bootstrap.php` now loads `src/` through that wrapper and then
   gives the tests PHP's own back. `KnownHostsFile` and `StreamCopier`
-  got the tests that were missing. The score was 96 % and is 87 % now,
-  so the gates in `infection.json5` go from 93 / 94 to 85 / 86 (#109).
+  got the tests that were missing. The score was 96 % and is 88 % now,
+  so the gates in `infection.json5` go from 93 / 94 to 86 / 86 (#109).
 
 ### Documentation
 
