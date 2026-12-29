@@ -8,6 +8,7 @@ use IDCT\Networking\Ssh\Exception\ConfigurationException;
 use IDCT\Networking\Ssh\KnownHosts\HostKeyDecision;
 use IDCT\Networking\Ssh\KnownHosts\KnownHostsFile;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\TestCase;
 
@@ -134,6 +135,34 @@ final class KnownHostsFileTest extends TestCase
         );
     }
 
+    public function testNegatedNameDoesNotDropTheNamesAfterIt(): void
+    {
+        $path = $this->tmpDir . '/negation-first';
+        $fp = str_repeat('e', 40);
+        file_put_contents($path, '!bad.example.com,good.example.com sha1-fpr ' . $fp . "\n");
+
+        $f = new KnownHostsFile($path);
+        self::assertSame(HostKeyDecision::Trusted, $f->verifyHost('good.example.com', 22, $fp));
+        self::assertSame(HostKeyDecision::NoEntries, $f->verifyHost('bad.example.com', 22, $fp));
+    }
+
+    public function testEveryLineOfAFileWithSeveralHostsIsRead(): void
+    {
+        $path = $this->tmpDir . '/three-hosts';
+        [$first, $second, $third] = [str_repeat('1', 40), str_repeat('2', 40), str_repeat('3', 40)];
+        file_put_contents($path, implode("\n", [
+            'first.example.com sha1-fpr ' . $first,
+            '   second.example.com sha1-fpr ' . $second . ' indented, with a comment',
+            'third.example.com sha1-fpr ' . $third . ' with a comment',
+        ]));
+
+        $f = new KnownHostsFile($path);
+        self::assertSame(HostKeyDecision::Trusted, $f->verifyHost('first.example.com', 22, $first));
+        self::assertSame(HostKeyDecision::Trusted, $f->verifyHost('second.example.com', 22, $second));
+        self::assertSame(HostKeyDecision::Trusted, $f->verifyHost('third.example.com', 22, $third));
+        self::assertSame(HostKeyDecision::Mismatch, $f->verifyHost('third.example.com', 22, $first));
+    }
+
     public function testPortQualifiedHostspecMatchesNonDefaultPortOnly(): void
     {
         $path = $this->tmpDir . '/port';
@@ -175,6 +204,16 @@ final class KnownHostsFileTest extends TestCase
 
         $f = new KnownHostsFile($path);
         self::assertSame(HostKeyDecision::Trusted, $f->verifyHost('example.com', 22, $lower));
+    }
+
+    public function testHostNameAndFingerprintMatchInAnyLetterCase(): void
+    {
+        $path = $this->tmpDir . '/host-case';
+        $fp = str_repeat('abcd', 10);
+        file_put_contents($path, 'Host.Example.COM sha1-fpr ' . $fp . "\n");
+
+        $f = new KnownHostsFile($path);
+        self::assertSame(HostKeyDecision::Trusted, $f->verifyHost('host.EXAMPLE.com', 22, strtoupper($fp)));
     }
 
     public function testStandardSshRsaEntryFingerprintMatch(): void
@@ -228,6 +267,17 @@ final class KnownHostsFileTest extends TestCase
         self::assertSame(HostKeyDecision::NoEntries, $f->verifyHost('other.com', 22, $fp));
     }
 
+    public function testHashedEntryWithAnEmptySaltIsSkippedEvenWhenItsHashFits(): void
+    {
+        $path = $this->tmpDir . '/empty-salt';
+        $fp = str_repeat('a', 40);
+        $hash = base64_encode(hash_hmac('sha1', 'example.com', '', true));
+        file_put_contents($path, '|1||' . $hash . ' sha1-fpr ' . $fp . "\n");
+
+        $f = new KnownHostsFile($path);
+        self::assertSame(HostKeyDecision::NoEntries, $f->verifyHost('example.com', 22, $fp));
+    }
+
     public function testHashedEntryWithBrokenSaltOrHashIsSkipped(): void
     {
         $path = $this->tmpDir . '/bad-hashed';
@@ -253,6 +303,32 @@ final class KnownHostsFileTest extends TestCase
 
     // ─── appendFingerprint ─────────────────────────────────────────────
 
+    /** @return iterable<string, array{?string, string}> the file before (null: none), what stays ahead of the new entry */
+    public static function filesToAppendTo(): iterable
+    {
+        $line = 'first.example.com sha1-fpr ' . str_repeat('1', 40);
+
+        yield 'no file' => [null, ''];
+        yield 'an empty file' => ['', ''];
+        yield 'only a newline' => ["\n", "\n"];
+        yield 'a last line with its newline' => [$line . "\n", $line . "\n"];
+        yield 'a last line without a newline' => [$line, $line . "\n"];
+    }
+
+    #[DataProvider('filesToAppendTo')]
+    public function testAppendFingerprintWritesOneLineAfterWhatTheFileHeld(?string $before, string $kept): void
+    {
+        $path = $this->tmpDir . '/append';
+        if ($before !== null) {
+            file_put_contents($path, $before);
+        }
+        $fp = str_repeat('abcd', 10);
+
+        (new KnownHostsFile($path))->appendFingerprint('example.com', 22, strtoupper($fp));
+
+        self::assertSame($kept . 'example.com sha1-fpr ' . $fp . "\n", file_get_contents($path));
+    }
+
     public function testAppendFingerprintCreatesFileWithStrictPerms(): void
     {
         $path = $this->tmpDir . '/sub/new-known-hosts';
@@ -267,6 +343,8 @@ final class KnownHostsFileTest extends TestCase
         self::assertSame(HostKeyDecision::Trusted, $f->verifyHost('example.com', 22, $fp));
         // File mode trimmed to 0600 on creation.
         self::assertSame('600', substr(sprintf('%o', fileperms($path) & 0o777), -3));
+        // The directory made on the way is for the owner only.
+        self::assertSame(0o700, fileperms($this->tmpDir . '/sub') & 0o777);
     }
 
     public function testAppendFingerprintEncodesPortInBrackets(): void

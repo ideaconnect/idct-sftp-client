@@ -64,7 +64,7 @@ use PHPUnit\Framework\TestCase;
 #[CoversClass(SftpClient::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Retry\RetryClassifier::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Auth\AuthDispatcher::class)]
-#[UsesClass(\IDCT\Networking\Ssh\Transfer\StreamCopier::class)]
+#[CoversClass(\IDCT\Networking\Ssh\Transfer\StreamCopier::class)]
 #[UsesClass(AuthMode::class)]
 #[UsesClass(Credentials::class)]
 #[UsesClass(RedownloadRemoteHasher::class)]
