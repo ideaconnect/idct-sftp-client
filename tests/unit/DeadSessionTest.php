@@ -121,6 +121,12 @@ final class DeadSessionTest extends TestCase
     /** @var array<int, int> id of each session the client disconnected => how many files and directories were open then */
     private array $ended = [];
 
+    /** @var array<int, object> every session the client opened and did not disconnect, one without an id too */
+    private array $transports = [];
+
+    /** @var array{string, \Closure}|null what {@see atMoment()} set and {@see moment()} has not run yet */
+    private ?array $signal = null;
+
     private ?\Throwable $disconnectThrows = null;
 
     private bool $serverIsGone = false;
@@ -157,6 +163,7 @@ final class DeadSessionTest extends TestCase
     {
         $this->fixture = new SftpFixture();
         $this->logger = new CapturingLogger();
+        $this->logger->afterRecord = $this->moment(...);
         // A server does not create the parents of a file it is asked to write.
         FakeSftpStreamWrapper::$createsParents = false;
         $this->ssh2 = $this->createMock(Ssh2FunctionsInterface::class);
@@ -164,22 +171,29 @@ final class DeadSessionTest extends TestCase
             ++$this->connects;
             if ($this->refusals > 0) {
                 --$this->refusals;
+                $this->moment('connect() is refused');
 
                 return false;
             }
+            if ($this->serverIsGone || hrtime(true) < $this->backAt) {
+                return false;
+            }
+            $session = (object) ['address' => $host . ':' . $port];
+            $this->transports[spl_object_id($session)] = $session;
+            $this->moment('connect() is done');
 
-            return $this->serverIsGone || hrtime(true) < $this->backAt
-                ? false
-                : (object) ['address' => $host . ':' . $port];
+            return $session;
         });
         $this->ssh2->method('authPassword')->willReturnCallback(function (object $session, string $user): bool {
             $this->logins[] = $user . '@' . $session->address;
+            $this->moment('the login is done');
 
             return ! $this->serverRejectsLogins;
         });
         // A disconnect ends the streams of its session too. A test cannot
         // see the real one: under an open stream ext-ssh2 crashes PHP.
         $this->ssh2->method('disconnect')->willReturnCallback(function (object $session): bool {
+            unset($this->transports[spl_object_id($session)]);
             if (isset($session->id)) {
                 FakeSftpStreamWrapper::$deadHandles[$session->id] = true;
                 $this->ended[$session->id] = FakeSftpStreamWrapper::$openStreams;
@@ -199,6 +213,7 @@ final class DeadSessionTest extends TestCase
             $handle = new \stdClass();
             $handle->id = ++$this->sessions;
             $session->id = $handle->id;
+            $this->moment('the SFTP subsystem is there');
 
             return $handle;
         });
@@ -209,6 +224,9 @@ final class DeadSessionTest extends TestCase
                 : false,
         );
         $this->ssh2->method('sftpStat')->willReturnCallback(function (object $h, string $p): array|false {
+            if ($p === '/') {
+                $this->moment('ping()');
+            }
             if (! $this->answers($h, 'sftpStat', $p) || isset($this->unstatable[$p])) {
                 return false;
             }
@@ -1736,6 +1754,274 @@ final class DeadSessionTest extends TestCase
         self::assertSame(2, $this->connects);
     }
 
+    // ─── close() while a call has no session (#104) ───────────────────
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function callsThatConnect(): iterable
+    {
+        yield from self::retriedCalls();
+        yield 'connect()' => ['connect()'];
+    }
+
+    #[DataProvider('callsThatConnect')]
+    public function testACloseAfterARefusedConnectStopsTheCall(string $call): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->clientWithoutASession($call, $policy);
+        $this->refusals = 1;
+        $question = $call === 'connect()' ? 1 : 2;
+        $connects = $this->connects + 1;
+        $this->atMoment('question ' . $question, $client->close(...));
+
+        try {
+            $this->transferWhole($client, $call);
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Call connect() first', $e->getMessage());
+        }
+
+        self::assertSame(range(1, $question), $policy->asked);
+        self::assertSame($connects, $this->connects);
+        self::assertFalse($client->ping());
+    }
+
+    /**
+     * Where a signal can find a call that has no session or is about to
+     * lose it. `upload()` starts on a session that has dropped.
+     *
+     * @return iterable<string, array{string, string}>
+     */
+    public static function momentsWithoutASession(): iterable
+    {
+        $moments = [
+            'question 1',
+            'ping()',
+            'session looks dead, reconnecting',
+            'connect() is refused',
+            'connect() is done',
+            'the login is done',
+            'the SFTP subsystem is there',
+            'SSH connect ok',
+        ];
+        foreach ($moments as $moment) {
+            yield 'upload(): ' . $moment => ['upload()', $moment];
+        }
+        foreach (array_diff($moments, ['ping()', 'session looks dead, reconnecting']) as $moment) {
+            yield 'connect(): ' . $moment => ['connect()', $moment];
+        }
+    }
+
+    #[DataProvider('momentsWithoutASession')]
+    public function testACloseWhileASessionIsDueStopsTheCallAndLeavesNoSession(string $call, string $moment): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->clientWithoutASession($call, $policy, $moment);
+        $state = fn(): array => [
+            $this->connects,
+            $policy->asked,
+            array_keys(array_column($this->logger->records, 'message'), 'session looks dead, reconnecting', true),
+        ];
+        $closed = null;
+        $this->atMoment($moment, static function () use ($client, $state, &$closed): void {
+            $client->close();
+            $closed = $state();
+        });
+
+        try {
+            $this->transferWhole($client, $call);
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString(
+                $moment === 'connect() is refused' ? 'Could not connect' : 'Call connect() first',
+                $e->getMessage(),
+            );
+        }
+
+        self::assertSame($closed, $state(), 'no connect, question or record of a reconnect after the close()');
+        self::assertSame([], $this->openSessions());
+        self::assertFalse($client->ping());
+    }
+
+    #[DataProvider('momentsWithoutASession')]
+    public function testACloseAndAConnectWhileASessionIsDueGiveTheCallThatSession(string $call, string $moment): void
+    {
+        $client = $this->clientWithoutASession($call, $this->countingPolicy(), $moment);
+        $connects = null;
+        $this->atMoment($moment, function () use ($client, &$connects): void {
+            $client->close()->connect('other.example.com');
+            $connects = $this->connects;
+        });
+
+        $this->transferWhole($client, $call);
+
+        self::assertSame($connects, $this->connects);
+        self::assertSame(['other.example.com:22'], $this->openSessions());
+        self::assertTrue($client->ping());
+    }
+
+    /**
+     * @return iterable<string, array{?string, ?string}> the pin of the call and the one of the handler
+     */
+    public static function pinsOfTwoServers(): iterable
+    {
+        [$first, $other] = [str_repeat('a', 40), str_repeat('b', 40)];
+        yield 'the call has a pin' => [$first, null];
+        yield 'the handler has a pin' => [null, $other];
+    }
+
+    /**
+     * The handler connects to another server while the call opens a session
+     * to its own: neither is checked with the pin of the other.
+     */
+    #[DataProvider('pinsOfTwoServers')]
+    public function testAConnectToAnotherServerDoesNotMixTheHostKeys(?string $pin, ?string $otherPin): void
+    {
+        $this->ssh2->method('fingerprintFlags')->willReturn(1);
+        $this->ssh2->method('fingerprint')->willReturnCallback(
+            static fn(object $session): string => str_repeat($session->address === 'example.com:22' ? 'a' : 'b', 40),
+        );
+        $client = new SftpClient(false, $this->ssh2, $this->countingPolicy());
+        $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+        $connect = static fn(string $host, ?string $pin): SftpClient => $client
+            ->connect($host, expectedFingerprint: $pin, fingerprintAlgorithm: FingerprintAlgorithm::Sha1);
+        $connect('example.com', $pin);
+        $this->dropSession();
+        $this->logins = [];
+        $this->atMoment('connect() is done', static fn(): SftpClient => $connect('other.example.com', $otherPin));
+
+        $this->transferWhole($client, 'upload()');
+
+        self::assertSame(['alice@other.example.com:22'], $this->logins);
+        self::assertSame(['other.example.com:22'], $this->openSessions());
+    }
+
+    /** A close() and a connect() take only the reconnect that was due then, not the one of a later drop. */
+    public function testADropAfterACloseAndAConnectIsStillReconnected(): void
+    {
+        $client = $this->client()->setChunkSize(2);
+        $chunk = 0;
+        $listener = $this->createStub(ProgressListenerInterface::class);
+        $listener->method('progress')->willReturnCallback(function () use ($client, &$chunk): void {
+            ++$chunk;
+            if ($chunk === 1) {
+                $client->close()->connect('example.com');
+            }
+            if ($chunk === 2) {
+                $this->dropSession();
+            }
+        });
+
+        $this->transferWhole($client, 'upload()', $listener);
+
+        self::assertSame(3, $this->sessions);
+    }
+
+    /** Nor do they take the delay of a later retry. */
+    public function testARetryAfterACloseAndAConnectStillWaits(): void
+    {
+        $client = $this->client($this->countingPolicy(delayMs: 60))->setChunkSize(2);
+        $failed = 0;
+        $reopen = static function () use ($client, &$failed): void {
+            $client->close()->connect('example.com');
+            // The open stream of the first session fails, the new session is fine.
+            FakeSftpStreamWrapper::$readFailures['ssh2.sftp://1/from.txt'] = true;
+            $failed = hrtime(true);
+        };
+
+        $this->transferWhole($client, 'download()', $this->onFirst('progress', $reopen));
+
+        self::assertGreaterThan(55_000_000, hrtime(true) - $failed);
+        self::assertSame(2, $this->sessions);
+    }
+
+    public function testASessionOfASignalHandlerThatDropsAtOnceIsReconnected(): void
+    {
+        $client = $this->clientWithoutASession('upload()', $this->countingPolicy());
+        $this->atMoment('question 1', function () use ($client): void {
+            $client->close()->connect('example.com');
+            $this->dropSession();
+        });
+
+        $this->transferWhole($client, 'upload()');
+
+        self::assertSame(3, $this->sessions);
+    }
+
+    /** What the call throws is the close(), not the failure of the attempt before it. */
+    public function testACloseAfterAnAttemptThatFailedInTheCopyIsAConnectionException(): void
+    {
+        $client = $this->client()->setChunkSize(2);
+        $this->atMoment('question 1', $client->close(...));
+
+        try {
+            $this->transferWhole($client, 'upload()', $this->onFirst('progress', $this->dropSession(...)));
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Call connect() first', $e->getMessage());
+        }
+
+        self::assertSame(TransferException::class, $this->logger->at('warning')[0]['context']['exception']);
+        self::assertSame(1, $this->connects);
+    }
+
+    public function testACloseBeforeTheDelayOfThePolicySkipsIt(): void
+    {
+        $client = $this->clientWithoutASession('upload()', $this->countingPolicy(delayMs: 1500));
+        $this->atMoment('question 1', $client->close(...));
+        $started = hrtime(true);
+
+        try {
+            $this->transferWhole($client, 'upload()');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException) {
+            self::assertLessThan(1_000_000_000, hrtime(true) - $started);
+        }
+    }
+
+    /** The hasher's download waits for the server inside the attempt of the upload. */
+    public function testACloseWhileAHasherWaitsForTheServerStopsTheUpload(): void
+    {
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy)->setRemoteHasher($this->hasherAcrossADrop());
+        $this->refusals = 1;
+        $this->atMoment('question 2', $client->close(...));
+
+        try {
+            $this->transferWhole($client, 'upload()');
+            self::fail('expected ConnectionException');
+        } catch (ConnectionException $e) {
+            self::assertStringContainsString('Call connect() first', $e->getMessage());
+        }
+
+        self::assertSame([1, 2], $policy->asked);
+        self::assertSame(2, $this->connects);
+        self::assertFalse($client->ping());
+    }
+
+    public function testACloseWhileUploadDirectoryWaitsForTheServerStopsABestEffortToo(): void
+    {
+        [, $existing] = $this->plantUpload();
+        $policy = $this->countingPolicy();
+        $client = $this->client($policy);
+        $this->refusals = 1;
+        $this->atMoment('question 2', $client->close(...));
+
+        $result = $client->uploadDirectory(
+            $this->source(),
+            '/dst',
+            progress: $this->dropAfterFirstFile(),
+            bestEffort: true,
+        );
+
+        self::assertSame($this->sources($existing), $this->failedPaths($result));
+        self::assertSame(array_fill(0, 2, ConnectionException::class), $this->failureClasses($result));
+        self::assertSame([1, 2], $policy->asked);
+        self::assertSame(2, $this->connects);
+        self::assertFalse($client->ping());
+    }
+
     // ─── removeDirectoryTree() ────────────────────────────────────────
 
     #[DataProvider('dropsInsideTheListing')]
@@ -2588,6 +2874,61 @@ final class DeadSessionTest extends TestCase
     }
 
     /**
+     * A client for {@see transferWhole()} that has to open a session: its
+     * own has dropped, or it never had one when `$call` is `connect()`.
+     * One connect is refused when `$moment` needs that.
+     */
+    private function clientWithoutASession(string $call, RetryPolicyInterface $policy, string $moment = ''): SftpClient
+    {
+        if ($call === 'connect()') {
+            $client = new SftpClient(false, $this->ssh2, $policy);
+            $client->setCredentials(Credentials::withPassword('alice', 'secret'));
+            $client->setLogger($this->logger);
+        } else {
+            $client = $this->client($policy);
+            $this->dropSession();
+        }
+        if ($moment === 'connect() is refused' || ($call === 'connect()' && $moment === 'question 1')) {
+            $this->refusals = 1;
+        }
+
+        return $client;
+    }
+
+    /**
+     * Runs `$handler` once, at the first `$moment` from now on: `question N`
+     * to {@see countingPolicy()}, the message of a log record, or a name the
+     * fake server gives to {@see moment()}. A signal that came during the
+     * call before finds the client there.
+     */
+    private function atMoment(string $moment, \Closure $handler): void
+    {
+        $this->signal = [$moment, $handler];
+    }
+
+    private function moment(string $moment): void
+    {
+        [$at, $handler] = $this->signal ?? ['', null];
+        if ($handler !== null && $at === $moment) {
+            $this->signal = null;
+            $handler();
+        }
+    }
+
+    /**
+     * @return list<string> `host:port` of every session that is open on a server, the client's own too
+     */
+    private function openSessions(): array
+    {
+        $open = array_filter(
+            $this->transports,
+            static fn(object $s): bool => ! isset($s->id, FakeSftpStreamWrapper::$deadHandles[$s->id]),
+        );
+
+        return array_values(array_map(static fn(object $s): string => $s->address, $open));
+    }
+
+    /**
      * A RedownloadRemoteHasher that finds the session dropped when it is
      * first asked. It answers `$answer` in place of the digest when set.
      */
@@ -2887,9 +3228,9 @@ final class DeadSessionTest extends TestCase
 
     /**
      * Runs a call of {@see retriedCalls()} and checks that all of it
-     * arrived. The fake server shares its root with the local side, so one
-     * pair of paths serves both directions. `walk()` and the two SCP calls
-     * take no listener.
+     * arrived, or connects. The fake server shares its root with the local
+     * side, so one pair of paths serves both directions. `walk()`, the two
+     * SCP calls and `connect()` take no listener.
      */
     private function transferWhole(
         SftpClient $client,
@@ -2897,6 +3238,10 @@ final class DeadSessionTest extends TestCase
         ?ProgressListenerInterface $progress = null,
     ): void {
         switch ($call) {
+            case 'connect()':
+                $client->connect('example.com');
+
+                return;
             case 'walk()':
                 $this->plantTree();
                 self::assertSame($this->wholeTree(), $this->entries($client->walk('/tree')));
@@ -2988,16 +3333,18 @@ final class DeadSessionTest extends TestCase
     }
 
     /**
-     * Retries five times after 1 ms and records each question. The 20th
-     * question throws, so that a loop without an end fails its test.
+     * Retries five times after `$delayMs` and records each question. The
+     * 20th question throws, so that a loop without an end fails its test.
      *
      * @return RetryPolicyInterface&object{asked: list<int>}
      */
-    private function countingPolicy(): RetryPolicyInterface
+    private function countingPolicy(int $delayMs = 1): RetryPolicyInterface
     {
-        return new class implements RetryPolicyInterface {
+        return new class ($delayMs, $this->moment(...)) implements RetryPolicyInterface {
             /** @var list<int> the attempt number of each question */
             public array $asked = [];
+
+            public function __construct(private readonly int $delayMs, private readonly \Closure $moment) {}
 
             public function nextDelayMs(int $attempt, SshException $lastError): int
             {
@@ -3005,8 +3352,9 @@ final class DeadSessionTest extends TestCase
                 if (\count($this->asked) === 20) {
                     throw new \LogicException('the retry loop does not end');
                 }
+                ($this->moment)('question ' . $attempt);
 
-                return $attempt > 5 ? 0 : 1;
+                return $attempt > 5 ? 0 : $this->delayMs;
             }
         };
     }

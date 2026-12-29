@@ -598,6 +598,21 @@
     `uploadDirectory()`, or looks for it in `exceptionClass`, has to look
     for `ConfigurationException`.
 
+* `close()` in a signal handler also stops a call that has no session at
+  that moment (#104): `connect()` while it opens a session or waits for
+  its next attempt, and every retried call while it reconnects after a
+  drop. The `close()` was ignored there. The call connected, went on to
+  its end and returned normally, and the client was connected again. It
+  now makes no further attempt and throws `ConnectionException` ("Call
+  connect() first").
+  - Who sees a change: callers that close the client in a signal handler.
+    `connect()` could return normally after that, with an open session. A
+    transfer closed in the delay before a retry throws at once; it used to
+    wait through the rest of the policy first, about 6 seconds with the
+    defaults.
+  - After a `close()` and a `connect()` in one handler the call goes on
+    over the new session. It could open another one in its place.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`

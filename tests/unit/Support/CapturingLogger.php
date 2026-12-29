@@ -21,6 +21,9 @@ final class CapturingLogger extends AbstractLogger implements LoggerInterface
     /** @var list<array{level: string, message: string, context: array<string, mixed>}> */
     public array $records = [];
 
+    /** @var (\Closure(string): void)|null runs after each record, with its message */
+    public ?\Closure $afterRecord = null;
+
     /**
      * @param array<string, mixed> $context
      */
@@ -31,6 +34,9 @@ final class CapturingLogger extends AbstractLogger implements LoggerInterface
             'message' => (string) $message,
             'context' => $context,
         ];
+        if ($this->afterRecord !== null) {
+            ($this->afterRecord)((string) $message);
+        }
     }
 
     /**

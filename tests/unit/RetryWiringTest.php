@@ -316,7 +316,7 @@ final class RetryWiringTest extends TestCase
 
         $this->expectException(ConfigurationException::class);
         $this->expectExceptionMessage('internal invariant violation');
-        $r->invoke($client);
+        $r->invoke($client, 0);
     }
 
     // ─── helpers ────────────────────────────────────────────────────────
