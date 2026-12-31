@@ -89,7 +89,9 @@ These bit during the 1.0 rewrite. Read before changing
    another file's size. Every request `SftpClient` makes over a session
    (the `sftp*` and `scp*` adapter calls, and stream calls on
    `ssh2.sftp://` paths) goes through `SftpClient::ask()` or `copy()` for
-   that reason, one request per call. A new public method belongs in
+   that reason, one request per call, except three: the `fclose()` of a
+   remote file, the `closedir()` of a remote directory and the `exec()` of
+   `ShellSumRemoteHasher`. A new public method belongs in
    `RequestTimeoutTest::calls()` too.
 
 ## Running things locally
@@ -161,7 +163,7 @@ signature what it touches.
 
 | Collaborator | Owns | Inputs |
 |---|---|---|
-| [`Transfer\StreamCopier`](src/Transfer/StreamCopier.php) | Chunked stream copy with progress emission; partial-path naming for atomic uploads; defensive seek. | `$from`, `$to`, `$chunkSize`, optional `ProgressListenerInterface`, optional `$beforeRead` closure. |
+| [`Transfer\StreamCopier`](src/Transfer/StreamCopier.php) | Chunked stream copy with progress emission; partial-path naming for atomic uploads; defensive seek. | `$from`, `$to`, `$chunkSize`, optional `ProgressListenerInterface`, optional `$beforeRead` and `$beforeWrite` closures. |
 | [`Transfer\TcpProbe`](src/Transfer/TcpProbe.php) | Pre-connect TCP reachability probe so dead hosts fail fast before libssh2's banner exchange. | `$host`, `$port`, `$timeoutSeconds`. |
 | [`KnownHosts\HostKeyVerifier`](src/KnownHosts/HostKeyVerifier.php) + [`HostKeyVerification`](src/KnownHosts/HostKeyVerification.php) | OpenSSH known_hosts file verification at connect time, TOFU append, mismatch detection. | `$session`, `$host`, `$port`, `$file`, `$onUnknownHost`, `Ssh2FunctionsInterface`. |
 | [`Auth\AuthDispatcher`](src/Auth/AuthDispatcher.php) | `AuthMode` → `ssh2_auth_*` dispatch + multi-factor "both" mode. | `$session`, `CredentialsInterface`, `Ssh2FunctionsInterface`. |

@@ -716,7 +716,11 @@ $client->connect('sftp.example.com');  // a new value holds from the next sessio
 ```
 
 - It needs **ext-ssh2 1.5.0 or later**. With an older one, and for a value
-  below 1, the setter throws `ConfigurationException`.
+  below 1 or above 2147482 (about 24 days), the setter throws
+  `ConfigurationException`.
+- `setRequestTimeout()` and `getRequestTimeout()` are on `SftpClient`, not on
+  `SftpClientInterface`. Code that is given the interface leaves the limit to
+  the place that creates the client.
 - The limit is for each request, not for the whole call. A transfer goes on
   for as long as each packet of about 30 KB gets through in time. A call can
   take several times the value before it ends: an upload whose server goes
@@ -728,8 +732,9 @@ $client->connect('sftp.example.com');  // a new value holds from the next sessio
   `makeDirectory()`, ...) fail until a retried one has done that, or until
   you call `connect()`. `ping()` and `fileExists()` return `false` until then.
 - The client tells a missing answer from a refusal by the time it took. A
-  call that fails for another reason after more than the limit, such as a
-  long SCP transfer, costs the session too.
+  refusal that takes longer than the limit costs the session too, and so does
+  an SCP transfer that fails after more than that. In every other transfer
+  the time spent on the local file or stream does not count.
 - A login without an answer is an `AuthenticationException` that says so. It
   is not retried, because the server can count it as a failed login.
 - Values below 10 are for fast lines only: at 4 KiB/s a limit of 4 ended
@@ -874,7 +879,7 @@ All errors are typed exceptions extending `IDCT\Networking\Ssh\Exception\SshExce
 
 | Exception                    | When                                          |
 |------------------------------|-----------------------------------------------|
-| `ConfigurationException`     | Missing credentials, bad mode, invalid key path, a fingerprint pin of the wrong shape or one the loaded ext-ssh2 cannot compute, a request timeout below 1 or without ext-ssh2 1.5.0, a local directory that `uploadDirectory()` cannot read |
+| `ConfigurationException`     | Missing credentials, bad mode, invalid key path, a fingerprint pin of the wrong shape or one the loaded ext-ssh2 cannot compute, a request timeout below 1, above 2147482 seconds or without ext-ssh2 1.5.0, a local directory that `uploadDirectory()` cannot read |
 | `ConnectionException`        | TCP/handshake failure, unreadable host key, no SFTP session yet, login directory not reported, dropped session that was not restored |
 | `HostKeyVerificationException` | The server's host key was refused: fingerprint mismatch, `known_hosts` mismatch, unknown host under `UnknownHostPolicy::Reject` (extends `ConnectionException`) |
 | `AuthenticationException`    | `ssh2_auth_*` rejected the credentials, or got no answer within the request timeout |
