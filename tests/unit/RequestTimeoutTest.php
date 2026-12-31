@@ -96,6 +96,9 @@ final class RequestTimeoutTest extends TestCase
     /** How long the lost request takes, in nanoseconds. */
     private int $wait = self::LIMIT * self::SECOND;
 
+    /** How long each request takes, in nanoseconds. */
+    private int $requestsTake = 0;
+
     /** @var (\Closure(): void)|null a signal handler that runs while the client waits for the lost answer */
     private ?\Closure $meanwhile = null;
 
@@ -424,6 +427,17 @@ final class RequestTimeoutTest extends TestCase
         self::assertSame(5, $client->stat('/tree/a.txt')['size']);
     }
 
+    /** ext-ssh2 is given a second more, so an answer can come after the limit. */
+    public function testAnAnswerAfterTheLimitIsAnAnswer(): void
+    {
+        $client = $this->client();
+        $this->requestsTake = self::LIMIT * self::SECOND;
+
+        self::assertSame(5, $client->stat('/tree/a.txt')['size']);
+        $client->upload($this->local('source.txt'), '/new.txt');
+        self::assertTrue($client->ping());
+    }
+
     public function testAFailedChunkWithinTheLimitKeepsTheSession(): void
     {
         $client = $this->client(retries: 1);
@@ -723,6 +737,7 @@ final class RequestTimeoutTest extends TestCase
     {
         FakeSftpStreamWrapper::$deadHandles = [];
         $this->asked[$session][] = $name;
+        FakeClock::pass($this->requestsTake);
         if ($session === 1 && \count($this->asked[1]) === $this->lost) {
             FakeSftpStreamWrapper::$deadHandles[1] = true;
             FakeClock::pass($this->wait);
