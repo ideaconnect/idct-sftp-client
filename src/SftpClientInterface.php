@@ -466,8 +466,9 @@ interface SftpClientInterface
      * end of `$stream` is a {@see \IDCT\Networking\Ssh\Exception\TransferException}
      * and is not retried. A non-blocking stream gives such a read when its
      * next bytes have not arrived yet: `stream_set_blocking($stream, true)`
-     * before the call avoids it. With ext-ssh2 1.6.1, the stream of
-     * `ssh2_exec()` is non-blocking until it is switched.
+     * before the call avoids it. The stream of `ssh2_exec()` is
+     * non-blocking until it is switched. With ext-ssh2 before 1.6.0 an
+     * early read from it fails instead, and a retry follows the rules below.
      *
      * A retry starts again where `$stream` was when the call began: the
      * client seeks it back to that position. A stream that cannot seek
