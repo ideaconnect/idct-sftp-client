@@ -124,6 +124,7 @@ instances still send `SSH_MSG_DISCONNECT` to the peer.
 | **Progress callbacks** | [§ Progress tracking](#progress-tracking) |
 | **Recursive directory operations** | [§ Recursive directory operations](#recursive-directory-operations) |
 | **Retry policy & lazy reconnect** | [§ Retry policy](#retry-policy) |
+| Request timeout (a server that stops answering) | [§ Request timeout](#request-timeout) |
 | Checksum verification (opt-in) | [§ Checksum verification](#checksum-verification) |
 | Logging (PSR-3) | [§ Logging](#logging) |
 | Runnable examples | [`examples/`](examples/) |
@@ -688,15 +689,55 @@ final class MyPolicy implements RetryPolicyInterface
 }
 ```
 
+### Request timeout
+
+When a server stops answering and the connection stays open (a frozen
+machine, a firewall that drops the packets), a call waits without end:
+`timeoutSeconds` covers only the TCP connect, and the retry policy sees no
+failure. A request timeout ends that wait:
+
+```php
+$client->setRequestTimeout(30);        // seconds; null, the default, waits without end
+$client->connect('sftp.example.com');  // a new value holds from the next session on
+```
+
+- It needs **ext-ssh2 1.5.0 or later**. With an older one, and for a value
+  below 1, the setter throws `ConfigurationException`.
+- The limit is for each request, not for the whole call. A transfer goes on
+  for as long as each packet of about 30 KB gets through in time. A call can
+  take several times the value before it ends: an upload whose server goes
+  silent for good waits about three times before it is sent again.
+- After a request without an answer the session counts as dropped, also when
+  the server comes back: libssh2 would take the late answer for the answer to
+  a later request. A retried call opens a new session and goes on. The calls
+  that are never retried (`stat()`, `remove()`, `rename()`,
+  `makeDirectory()`, ...) fail until a retried one has done that, or until
+  you call `connect()`. `ping()` and `fileExists()` return `false` until then.
+- The client tells a missing answer from a refusal by the time it took. A
+  call that fails for another reason after more than the limit, such as a
+  long SCP transfer, costs the session too.
+- A login without an answer is an `AuthenticationException` that says so. It
+  is not retried, because the server can count it as a failed login.
+- Values below 10 are for fast lines only: at 4 KiB/s a limit of 4 ended
+  healthy transfers in both directions, and with 10 they arrived. A server
+  that is slow to answer a login needs more.
+- Two waits have no limit: the SSH handshake inside `connect()` (a server
+  that accepts the connection and then sends nothing), and the output of the
+  command that `ShellSumRemoteHasher` runs, which is silent for as long as
+  the server hashes. `close()` on a silent session can wait once as well.
+
 > **Verified by Behat:**
 > [`fault-injection.feature`](tests/functional/features/fault-injection.feature)
 > (latency + bandwidth-cap toxics: retry holds up under real adversity;
-> an upload whose first two reconnects are refused arrives),
+> an upload whose first two reconnects are refused arrives; with a request
+> timeout, an upload whose server goes silent arrives, a late answer is not
+> taken for another one, and a slow line is not taken for a silent server),
 > [`readme.feature → setRetryPolicy(NoRetryPolicy) at runtime takes effect`](tests/functional/features/readme.feature),
 > [`readme.feature → ping() returns true on a healthy session`](tests/functional/features/readme.feature),
 > [`readme.feature → ping() returns false after close()`](tests/functional/features/readme.feature).
 > **Unit tests:** [`RetryWiringTest`](tests/unit/RetryWiringTest.php),
 > [`DeadSessionTest`](tests/unit/DeadSessionTest.php) (a session that drops, a server that is away),
+> [`RequestTimeoutTest`](tests/unit/RequestTimeoutTest.php) (each request of each call without an answer),
 > [`ExponentialBackoffRetryPolicyTest`](tests/unit/ExponentialBackoffRetryPolicyTest.php),
 > [`NoRetryPolicyTest`](tests/unit/NoRetryPolicyTest.php),
 > [`StreamRetryTest`](tests/unit/StreamRetryTest.php).
@@ -819,10 +860,10 @@ All errors are typed exceptions extending `IDCT\Networking\Ssh\Exception\SshExce
 
 | Exception                    | When                                          |
 |------------------------------|-----------------------------------------------|
-| `ConfigurationException`     | Missing credentials, bad mode, invalid key path, a fingerprint pin of the wrong shape or one the loaded ext-ssh2 cannot compute, a local directory that `uploadDirectory()` cannot read |
+| `ConfigurationException`     | Missing credentials, bad mode, invalid key path, a fingerprint pin of the wrong shape or one the loaded ext-ssh2 cannot compute, a request timeout below 1 or without ext-ssh2 1.5.0, a local directory that `uploadDirectory()` cannot read |
 | `ConnectionException`        | TCP/handshake failure, unreadable host key, no SFTP session yet, login directory not reported, dropped session that was not restored |
 | `HostKeyVerificationException` | The server's host key was refused: fingerprint mismatch, `known_hosts` mismatch, unknown host under `UnknownHostPolicy::Reject` (extends `ConnectionException`) |
-| `AuthenticationException`    | `ssh2_auth_*` rejected the credentials        |
+| `AuthenticationException`    | `ssh2_auth_*` rejected the credentials, or got no answer within the request timeout |
 | `TransferException`          | Upload / download / SCP failure               |
 | `RemoteFilesystemException`  | Remote stat / mkdir / rmdir / rename / unlink / list failure |
 | `InvalidPathException`       | Path validation rejected the input (extends `ConfigurationException`) |
