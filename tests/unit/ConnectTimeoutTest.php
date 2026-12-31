@@ -92,6 +92,7 @@ final class ConnectTimeoutTest extends TestCase
     {
         yield 'a timeout' => [4, '4'];
         yield 'a timeout of 0, a limit too' => [0, '0'];
+        yield 'a negative timeout, which is none' => [-1, self::CONFIGURED];
         yield 'no timeout' => [null, self::CONFIGURED];
     }
 

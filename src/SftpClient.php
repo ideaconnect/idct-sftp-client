@@ -635,7 +635,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         // ext-ssh2 has no other way to limit its TCP connect, and a connection
         // of our own to test the port is what OpenSSH penalises.
-        $previousTimeout = $timeoutSeconds !== null && \function_exists('ini_set')
+        $previousTimeout = $timeoutSeconds !== null && $timeoutSeconds >= 0 && \function_exists('ini_set')
             ? ini_set('default_socket_timeout', $timeoutSeconds)
             : false;
 

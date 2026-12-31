@@ -658,10 +658,6 @@
     of the connect only. Where a script cannot change that option
     (`php_admin_value`, or `ini_set()` in `disable_functions`), its
     configured value is the limit and `timeoutSeconds` has no effect.
-  - A negative `timeoutSeconds` no longer falls back to
-    `default_socket_timeout`. It sets no limit of PHP's, so a host that
-    does not answer is given up only when the operating system gives up
-    (about two minutes on Linux by default).
 
 ### Improvements
 
