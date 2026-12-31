@@ -28,8 +28,9 @@ final class StreamCopier
      * whether the whole operation (size verification, rename, checksum,
      * …) succeeds, and only the caller knows.
      *
-     * Avoids `feof()` because some libssh2 stream wrappers return true on
-     * EOF incorrectly; `fread === ''` is the reliable signal.
+     * An empty read ends the copy only when `feof()` agrees. `feof()` is
+     * asked only after an empty read, because some libssh2 stream wrappers
+     * return true too early.
      *
      * @param resource $from
      * @param resource $to
@@ -42,7 +43,9 @@ final class StreamCopier
      * @return int<0, max> total bytes copied
      *
      * @throws TransferException on any fread/fwrite failure (with the
-     *         caller-supplied `$failureMessage` as the exception text).
+     *         caller-supplied `$failureMessage` as the exception text), and
+     *         when a read finds no data ready and `$from` is not at its end
+     *         (with a message of its own, so that it is not retried).
      */
     public static function copy(
         mixed $from,
@@ -62,6 +65,16 @@ final class StreamCopier
                 throw new TransferException($failureMessage);
             }
             if ($buf === '') {
+                // feof(), not the meta data's `eof`: an ssh2_exec() stream
+                // of ext-ssh2 1.6.1 has no such key.
+                if (! feof($from)) {
+                    // Not $failureMessage: RetryClassifier retries that one.
+                    throw new TransferException(
+                        'The source stream has no data ready and is not at its end. '
+                        . 'A non-blocking stream has to be switched with stream_set_blocking($stream, true) before the call.',
+                    );
+                }
+
                 return $copied;
             }
             $written = @fwrite($to, $buf);
