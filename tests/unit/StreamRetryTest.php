@@ -390,6 +390,24 @@ final class StreamRetryTest extends TestCase
         self::assertSame(1, $this->attempts($progress));
     }
 
+    /**
+     * The meta data of `php://temp` has no `eof` key: only feof() can tell
+     * that such a source has ended (#115).
+     */
+    public function testSendsASourceWhoseMetaDataHasNoEofKey(): void
+    {
+        $source = fopen('php://temp', 'r+b');
+        self::assertIsResource($source);
+        $this->streams[] = $source;
+        fwrite($source, self::CONTENT);
+        rewind($source);
+        self::assertArrayNotHasKey('eof', stream_get_meta_data($source));
+
+        $this->client()->uploadStream($source, self::DESTINATION);
+
+        self::assertSame(self::CONTENT, $this->fixture->readRemote(self::DESTINATION));
+    }
+
     // ─── downloadStream() ─────────────────────────────────────────────
 
     public function testRetriesADownloadIntoASeekableSinkFromItsStart(): void
