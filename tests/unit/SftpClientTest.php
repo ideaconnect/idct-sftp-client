@@ -32,7 +32,6 @@ use Psr\Log\NullLogger;
 #[UsesClass(\IDCT\Networking\Ssh\Retry\RetryClassifier::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Auth\AuthDispatcher::class)]
 #[UsesClass(\IDCT\Networking\Ssh\Transfer\StreamCopier::class)]
-#[UsesClass(\IDCT\Networking\Ssh\Transfer\TcpProbe::class)]
 #[UsesClass(AuthMode::class)]
 #[UsesClass(Credentials::class)]
 #[UsesClass(FingerprintAlgorithm::class)]
@@ -520,35 +519,6 @@ final class SftpClientTest extends TestCase
             ->willReturn($digest);
 
         $client->connect('h', 22, null, $digest, FingerprintAlgorithm::Md5, FingerprintEncoding::Raw);
-    }
-
-    public function testConnectTimeoutProbeFailsFast(): void
-    {
-        $client = $this->newClientWithCredentials();
-        $this->ssh2->expects(self::never())->method('connect');
-        $this->expectException(ConnectionException::class);
-        $this->expectExceptionMessage('TCP probe to 127.0.0.1:1 failed within 1s');
-        // Port 1 is reserved and not listening.
-        $client->connect('127.0.0.1', 1, 1);
-    }
-
-    public function testConnectTimeoutProbeSucceedsThenProceeds(): void
-    {
-        // Open a real listening socket so probeTcp succeeds.
-        $server = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
-        self::assertNotFalse($server, $errstr);
-        $port = (int) parse_url(stream_socket_get_name($server, false), PHP_URL_PORT);
-
-        try {
-            $client = $this->newClientWithCredentials();
-            $this->ssh2->method('connect')->willReturn($this->session);
-            $this->ssh2->method('authPassword')->willReturn(true);
-            $this->ssh2->method('sftp')->willReturn($this->sftpHandle);
-            $client->connect('127.0.0.1', $port, 1);
-            self::assertNotNull($client);
-        } finally {
-            fclose($server);
-        }
     }
 
     // ─── close() / __destruct ──────────────────────────────────────────
