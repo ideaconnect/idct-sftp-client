@@ -463,8 +463,9 @@ has no length to compare with.
 Pass `uploadStream()` a blocking stream. A non-blocking one gives an empty
 read when its next bytes have not arrived yet: the call then throws
 `TransferException` and is not retried. Call
-`stream_set_blocking($stream, true)` before the upload. With ext-ssh2
-1.6.1, this is needed for the stream of `ssh2_exec()`.
+`stream_set_blocking($stream, true)` before the upload. The stream of
+`ssh2_exec()` is non-blocking until you do. With ext-ssh2 before 1.6.0 an
+early read from it fails instead, and a retry follows the rules below.
 
 `uploadStream` honours the atomic flag (writes to a partial, renames on
 success). Both methods accept an optional `ProgressListenerInterface`

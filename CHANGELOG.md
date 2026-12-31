@@ -625,10 +625,12 @@
   retried, and moves nothing into place.
   - Who sees a change: callers that pass a non-blocking stream whose next
     bytes have not arrived at one of the reads, such as a socket after
-    `stream_set_blocking($stream, false)` or, with ext-ssh2 1.6.1, the
-    stream of `ssh2_exec()`. Call `stream_set_blocking($stream, true)`
-    before the upload. A non-blocking stream that has all its data and
-    has ended is sent as before.
+    `stream_set_blocking($stream, false)` or, with ext-ssh2 1.6.0 or
+    later, the stream of `ssh2_exec()`. Call
+    `stream_set_blocking($stream, true)` before the upload. A
+    non-blocking stream that has all its data and has ended is sent as
+    before. A custom stream wrapper whose `stream_eof()` never returns
+    true is refused too.
   - With atomic uploads off, the bytes sent so far stay at the
     destination.
   - The docblock, the README and `examples/07-stream-from-s3.php` name

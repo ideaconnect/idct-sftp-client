@@ -65,8 +65,8 @@ final class StreamCopier
                 throw new TransferException($failureMessage);
             }
             if ($buf === '') {
-                // feof(), not the meta data's `eof`: an ssh2_exec() stream
-                // of ext-ssh2 1.6.1 has no such key.
+                // feof(), not the meta data's `eof`: php://temp has no such
+                // key, nor has an ssh2_exec() stream from ext-ssh2 1.6.0 on.
                 if (! feof($from)) {
                     // Not $failureMessage: RetryClassifier retries that one.
                     throw new TransferException(
