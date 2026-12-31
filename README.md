@@ -990,7 +990,8 @@ tests/functional/bin/down     # stop fixture
 ```
 
 CI runs PHP 8.2 / 8.3 / 8.4 across both atmoz and OpenSSH 9.x backends in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml). The unit-test
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml), and the OpenSSH
+backend once more with libssh2 1.11.0 (Ubuntu 24.04). The unit-test
 coverage gate enforces **100% line coverage** on every file except
 `src/Ssh2/Ssh2Functions.php` (the thin ext-ssh2 delegation layer covered
 by Behat).

@@ -133,12 +133,13 @@ jobs:
         run: vendor/bin/infection --threads=4 --no-progress --no-interaction --logger-github
 
   functional:
-    name: Functional tests (Behat, PHP ${{ matrix.php }}, server ${{ matrix.server.name }})
-    runs-on: ubuntu-latest
+    name: Functional tests (Behat, PHP ${{ matrix.php }}, server ${{ matrix.server.name }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     needs: unit
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         php: ["8.2", "8.3", "8.4"]
         # Multi-server matrix: atmoz/sftp (chroot, alpine, libssh2-flavour)
         # and OpenSSH 9.x (full OpenSSH daemon). Both fixtures are brought
@@ -151,6 +152,15 @@ jobs:
         server:
           - { name: atmoz,   port: 2222, behat_tags: "~@needs-shell" }
           - { name: openssh, port: 2223, behat_tags: "" }
+        # One leg with an older libssh2: 1.11.1 changed how it waits for an
+        # answer, and `ubuntu-latest` moved past that release unnoticed.
+        # `os` has to be an axis above: without it this entry would not add
+        # a leg, it would move the existing 8.2/openssh leg.
+        include:
+          - os: ubuntu-24.04
+            php: "8.2"
+            server: { name: openssh, port: 2223, behat_tags: "" }
+            libssh2: "1.11.0"
     steps:
       - uses: actions/checkout@v7
       - name: Setup PHP
@@ -159,6 +169,19 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: ssh2, mbstring
           coverage: none
+      - name: Show the loaded libssh2
+        # `php --ri ssh2` names the release ext-ssh2 was built with, so the
+        # library itself is asked. The leg for an older libssh2 fails when
+        # the runner no longer has it.
+        env:
+          EXPECTED: ${{ matrix.libssh2 }}
+        run: |
+          loaded=$(php -r 'echo FFI::cdef("const char *libssh2_version(int);", "libssh2.so.1")->libssh2_version(0);')
+          echo "ext-ssh2 $(php -r 'echo phpversion("ssh2");'), libssh2 ${loaded}"
+          if [ -n "$EXPECTED" ] && [ "$loaded" != "$EXPECTED" ]; then
+            echo "::error::This leg is there for libssh2 ${EXPECTED}, but the runner has ${loaded}."
+            exit 1
+          fi
       - name: Composer install
         run: composer install --no-progress --no-interaction --prefer-dist
       - name: Generate fixture SSH keypair
