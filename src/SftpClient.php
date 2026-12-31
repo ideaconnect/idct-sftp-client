@@ -133,6 +133,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** Default chunk size if the caller doesn't override (1 MiB). */
     public const DEFAULT_CHUNK_SIZE = 1 << 20;
 
+    /**
+     * Highest limit of {@see setRequestTimeout()} in seconds. libssh2 hands
+     * the milliseconds to `poll()` as an `int`, and it is given a second
+     * more than the limit, see {@see Ssh2Functions::setTimeout()}.
+     */
+    private const MAX_REQUEST_TIMEOUT = 2147482;
+
     private readonly Ssh2FunctionsInterface $ssh2;
 
     /**
@@ -159,13 +166,15 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private ?int $sessionTimeout = null;
 
     /**
-     * SFTP handle on which a request got no answer within the limit. The
+     * SFTP handles on which a request got no answer within the limit. The
      * answer can still come, and libssh2 then gives it to the next request
-     * of the same kind, so {@see ask()} sends nothing over it any more.
+     * of the same kind, so {@see ask()} sends nothing over them any more.
+     * There can be several: an older call can still run on one when a newer
+     * session goes silent too.
      *
-     * @var resource|null
+     * @var array<int, resource>
      */
-    private mixed $silentSftp = null;
+    private array $silentSftps = [];
 
     /**
      * Expected host-key digest to match against on connect, normalised by
@@ -374,20 +383,29 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      *
      * A session on which a request got no answer counts as dropped, because
      * a late answer would be taken for the answer to a later request. A
-     * retried call opens a new session by itself. The other calls fail
-     * until one did, or until {@see connect()}.
+     * refusal that takes longer than the limit has the same effect as no
+     * answer. A retried call opens a new session by itself. The other calls
+     * fail until one did, or until {@see connect()}.
      *
      * Two waits have no limit: the SSH handshake inside {@see connect()},
      * and the output of the command that a
      * {@see \IDCT\Networking\Ssh\Checksum\ShellSumRemoteHasher} runs.
      *
-     * @throws ConfigurationException when `$seconds` is less than 1, or the
-     *         loaded ext-ssh2 has no `ssh2_set_timeout()`.
+     * @throws ConfigurationException when `$seconds` is less than 1 or more
+     *         than 2147482 (about 24 days), or the loaded ext-ssh2 has no
+     *         `ssh2_set_timeout()`.
      */
     public function setRequestTimeout(?int $seconds): self
     {
         if ($seconds !== null && $seconds < 1) {
             throw new ConfigurationException(\sprintf('The request timeout must be >= 1 second; got %d.', $seconds));
+        }
+        if ($seconds !== null && $seconds > self::MAX_REQUEST_TIMEOUT) {
+            throw new ConfigurationException(\sprintf(
+                'The request timeout must be <= %d seconds; got %d.',
+                self::MAX_REQUEST_TIMEOUT,
+                $seconds,
+            ));
         }
         if ($seconds !== null && ! $this->ssh2->supportsTimeout()) {
             throw new ConfigurationException(
@@ -828,9 +846,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function endClosedSessions(): void
     {
-        // Before the disconnects: the handle would outlive its session.
-        if ($this->silentSftp !== $this->sftp) {
-            $this->silentSftp = null;
+        // Before the disconnects: a handle would outlive its session.
+        foreach ($this->silentSftps as $key => $silent) {
+            if ($silent !== $this->sftp) {
+                unset($this->silentSftps[$key]);
+            }
         }
         while (($closed = array_shift($this->closedSessions)) !== null) {
             [$session, $scope] = $closed;
@@ -918,6 +938,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         $localStream,
                         $progress,
                         'Failed to copy remote stream to local file: ' . $savePath,
+                        upload: false,
                     );
                 } finally {
                     fclose($localStream);
@@ -1045,6 +1066,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         $remoteStream,
                         $progress,
                         'Failed to copy local stream to remote file: ' . $writePath,
+                        upload: true,
                     );
                 } finally {
                     fclose($remoteStream);
@@ -1183,6 +1205,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     $remoteStream,
                     $progress,
                     'Failed to copy local stream to remote file: ' . $writePath,
+                    upload: true,
                 );
             } finally {
                 fclose($remoteStream);
@@ -1331,6 +1354,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                     $stream,
                     $progress,
                     'Failed to copy remote stream to caller stream for: ' . $remoteFilePath,
+                    upload: false,
                 );
             } finally {
                 fclose($remoteStream);
@@ -1497,6 +1521,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         $remoteStream,
                         $progress,
                         'Failed to copy local stream to remote file: ' . $partialPath,
+                        upload: true,
                     );
                 } finally {
                     fclose($remoteStream);
@@ -1685,6 +1710,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         $localStream,
                         $progress,
                         'Failed to copy remote stream to local file: ' . $savePath,
+                        upload: false,
                     );
                 } finally {
                     fclose($localStream);
@@ -3036,7 +3062,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function ask(mixed $sftp, \Closure $request): mixed
     {
-        if ($sftp === $this->silentSftp) {
+        if (\in_array($sftp, $this->silentSftps, true)) {
             return false;
         }
         $limit = $this->sessionTimeout;
@@ -3064,7 +3090,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** @param resource $sftp */
     private function giveUp(mixed $sftp): void
     {
-        $this->silentSftp = $sftp;
+        $this->silentSftps[] = $sftp;
         $this->log('warning', 'SSH session gave no answer in time, it is not used any more');
     }
 
@@ -3072,9 +3098,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * {@see StreamCopier::copy()} between a local stream and one over
      * `$sftp`, where each chunk counts as one request of {@see ask()}.
      *
+     * The limit is for the server only: an upload's writes and a download's
+     * reads. A local stream that stalls and then fails says nothing about
+     * the session.
+     *
      * @param resource $sftp
      * @param resource $from
      * @param resource $to
+     * @param bool $upload whether `$to` is the stream over `$sftp`, else `$from`
      * @return int<0, max>
      *
      * @throws ConnectionException the client was closed, or `$sftp` got no answer before
@@ -3085,21 +3116,36 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         mixed $to,
         ?ProgressListenerInterface $progress,
         string $failureMessage,
+        bool $upload,
     ): int {
         $limit = $this->sessionTimeout;
         $started = hrtime(true);
-        $beforeRead = function () use ($sftp, &$started): void {
+        $asking = false; // whether the copy waits for the server now, or for the local stream
+        $beforeRead = function () use ($sftp, $upload, &$asking, &$started): void {
             $this->requireSftp(); // the listener can have closed the client
-            if ($sftp === $this->silentSftp) {
+            if (\in_array($sftp, $this->silentSftps, true)) {
                 throw new ConnectionException('The SSH session dropped: the server did not answer in time.');
             }
+            $asking = ! $upload;
+            $started = hrtime(true);
+        };
+        $beforeWrite = static function () use ($upload, &$asking, &$started): void {
+            $asking = $upload;
             $started = hrtime(true);
         };
 
         try {
-            return StreamCopier::copy($from, $to, $this->chunkSize, $progress, $failureMessage, $beforeRead);
+            return StreamCopier::copy(
+                $from,
+                $to,
+                $this->chunkSize,
+                $progress,
+                $failureMessage,
+                $beforeRead,
+                $beforeWrite,
+            );
         } catch (TransferException $e) {
-            if (self::tookTheLimit($started, $limit)) {
+            if ($asking && self::tookTheLimit($started, $limit)) {
                 $this->giveUp($sftp);
             }
 
@@ -3369,9 +3415,17 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 // the delay. A server that is away needs that time to come back.
                 // Not a session that a signal handler has opened meanwhile.
                 if (! $connect && ! $this->ping() && $session === $this->sshSession) {
+                    // No call between the comparison and these: PHP can run a
+                    // signal handler at one, and its session would be lost.
+                    $dropped = $this->sftp;
                     $this->sftp = null;
                     $this->sshSession = null;
-                    $this->silentSftp = null;
+                    // Only the dropped one: an older call can still hold another.
+                    foreach ($this->silentSftps as $key => $silent) {
+                        if ($silent === $dropped) {
+                            unset($this->silentSftps[$key]);
+                        }
+                    }
                     $connect = true;
                     $this->log('warning', 'session looks dead, reconnecting');
                 }

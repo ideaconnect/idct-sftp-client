@@ -29,6 +29,7 @@ use IDCT\Networking\Ssh\Retry\RetryClassifier;
 use IDCT\Networking\Ssh\Retry\RetryPolicyInterface;
 use IDCT\Networking\Ssh\SftpClient;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
+use IDCT\Networking\Ssh\Tests\Support\CapturingLogger;
 use IDCT\Networking\Ssh\Tests\Support\FakeClock;
 use IDCT\Networking\Ssh\Tests\Support\FakeSftpStreamWrapper;
 use IDCT\Networking\Ssh\Tests\Support\SftpFixture;
@@ -47,13 +48,13 @@ require_once __DIR__ . '/Support/hrtime.php';
  *
  * libssh2 gives the late answer to the next request of the same kind, so a
  * session on which one request got no answer must not be asked anything
- * again. The fake server here loses exactly one request, the one that
- * {@see lose()} picks: that one takes the whole limit on {@see FakeClock} and
- * fails, and every later one would be answered. What the client still asks
- * over that session is in {@see $asked}.
+ * again. The fake server here loses the requests that {@see lose()} picks,
+ * one for each session at most: such a request takes the whole limit on
+ * {@see FakeClock} and fails, and every later one would be answered. What the
+ * client still asks over a session is in {@see $asked}.
  */
 #[CoversClass(SftpClient::class)]
-#[UsesClass(StreamCopier::class)]
+#[CoversClass(StreamCopier::class)]
 #[UsesClass(AuthDispatcher::class)]
 #[UsesClass(AuthFailureRateLimiter::class)]
 #[UsesClass(AuthMode::class)]
@@ -90,8 +91,8 @@ final class RequestTimeoutTest extends TestCase
     /** @var array<int, list<string>> id of a session => the requests over it since {@see client()} */
     private array $asked = [];
 
-    /** Which request over the first session gets no answer; 0 for none. */
-    private int $lost = 0;
+    /** @var array<int, int> id of a session => which request over it gets no answer */
+    private array $lost = [];
 
     /** How long the lost request takes, in nanoseconds. */
     private int $wait = self::LIMIT * self::SECOND;
@@ -192,6 +193,8 @@ final class RequestTimeoutTest extends TestCase
         yield '0' => [0, true, 'must be >= 1 second; got 0'];
         yield 'a negative value' => [-1, true, 'must be >= 1 second; got -1'];
         yield 'an ext-ssh2 without the function' => [10, false, 'from 1.5.0 on'];
+        yield 'one above the highest' => [2147483, true, 'must be <= 2147482 seconds; got 2147483.'];
+        yield 'the highest integer' => [PHP_INT_MAX, true, 'must be <= 2147482 seconds; got ' . PHP_INT_MAX . '.'];
     }
 
     #[DataProvider('refusedValues')]
@@ -208,6 +211,13 @@ final class RequestTimeoutTest extends TestCase
         }
         self::assertSame(7, $client->getRequestTimeout());
         self::assertNull($client->setRequestTimeout(null)->getRequestTimeout());
+    }
+
+    public function testTheHighestValueReachesTheSession(): void
+    {
+        $this->client(limit: 2147482);
+
+        self::assertSame(['1: connect', '1: limit 2147482', '1: login'], $this->opening);
     }
 
     public function testTheLimitIsSetBetweenTheConnectAndTheLoginAtAReconnectToo(): void
@@ -465,6 +475,141 @@ final class RequestTimeoutTest extends TestCase
         self::assertSame('payload', $this->fixture?->readRemote('/new.txt'));
     }
 
+    // ─── the local side of a transfer ─────────────────────────────────
+
+    /**
+     * The call with the stream that stalls, the name of that stream's call
+     * that does, and which one of them.
+     *
+     * @return iterable<string, array{\Closure(SftpClient, resource): mixed, string, string, int}>
+     */
+    public static function stallingStreams(): iterable
+    {
+        $upload = static fn(SftpClient $c, mixed $source): mixed => $c->uploadStream($source, '/new.bin');
+        $download = static fn(SftpClient $c, mixed $target): mixed => $c->downloadStream('/tree/a.txt', $target);
+
+        yield 'a source before its first byte' => [$upload, 'big.bin', 'read', 1];
+        yield 'a source in the middle' => [$upload, 'big.bin', 'read', 2];
+        yield 'a target' => [$download, 'out.bin', 'write', 1];
+    }
+
+    /**
+     * The server has nothing to do with it, so the session is kept, and the
+     * partial can be deleted over it.
+     *
+     * @param \Closure(SftpClient, resource): mixed $transfer
+     */
+    #[DataProvider('stallingStreams')]
+    public function testALocalStreamThatStallsAndFailsKeepsTheSession(
+        \Closure $transfer,
+        string $name,
+        string $operation,
+        int $nth,
+    ): void {
+        // More than one read of PHP's 8192 bytes, so that there is a middle.
+        $this->fixture?->writeRemote('/local/big.bin', str_repeat('x', 10_000));
+        $client = $this->client();
+        $stream = $this->slowLocal($name, $operation === 'read' ? 'rb' : 'wb', $operation, $nth);
+
+        try {
+            $transfer($client, $stream);
+            self::fail('expected TransferException');
+        } catch (TransferException) {
+        }
+
+        self::assertTrue($client->ping());
+        self::assertSame(1, $this->sessions);
+        self::assertSame([], preg_grep('/\.partial-/', array_keys($this->files())));
+    }
+
+    public function testTheTimeOfASlowSourceDoesNotCountForTheWriteAfterIt(): void
+    {
+        $client = $this->client();
+        $source = $this->slowLocal('source.txt', 'rb', 'read', 1, fails: false);
+        // open, then the write: refused at once
+        $this->lose(2, 0);
+
+        try {
+            $client->uploadStream($source, '/new.txt');
+            self::fail('expected TransferException');
+        } catch (TransferException) {
+        }
+
+        self::assertTrue($client->ping());
+    }
+
+    public function testAWriteWithoutAnAnswerAfterASlowSourceCostsTheSession(): void
+    {
+        $client = $this->client();
+        $source = $this->slowLocal('source.txt', 'rb', 'read', 1, fails: false);
+        // open, then the write
+        $this->lose(2);
+
+        try {
+            $client->uploadStream($source, '/new.txt');
+            self::fail('expected TransferException');
+        } catch (TransferException) {
+        }
+
+        self::assertFalse($client->ping());
+        self::assertSame(['open', 'write'], $this->asked[1]);
+    }
+
+    // ─── more than one session without an answer ──────────────────────
+
+    /** The older request returns last, and its mark must not take the place of the newer one. */
+    public function testASessionConnectedWhileARequestWaitsIsMarkedAsWell(): void
+    {
+        $client = $this->client();
+        // the stat, then the rename
+        $this->lose(2);
+        $this->lose(1, session: 2);
+        $this->meanwhile = function () use ($client): void {
+            $this->meanwhile = null;
+            $client->connect('other.example.com');
+            self::assertFalse($client->ping());
+        };
+
+        try {
+            $client->rename('/tree/a.txt', '/tree/new.txt');
+            self::fail('expected RemoteFilesystemException');
+        } catch (RemoteFilesystemException) {
+        }
+
+        self::assertFalse($client->ping());
+        self::assertSame([1 => ['sftpStat', 'sftpRename'], 2 => ['sftpStat']], $this->asked);
+    }
+
+    /**
+     * A call can still hold a silent session while a later one drops another
+     * and opens the next: the first one's mark has to stay.
+     */
+    public function testAReconnectForgetsOnlyTheSessionItDrops(): void
+    {
+        $client = $this->client(retries: 1);
+        // the first level of the recursive mkdir, and the first request of the download
+        $this->lose(1);
+        $this->lose(1, session: 2);
+        $logger = new CapturingLogger();
+        $logger->afterRecord = function (string $message) use ($client, $logger): void {
+            if (str_starts_with($message, 'SSH session gave no answer')) {
+                $logger->afterRecord = null;
+                $client->connect('other.example.com');
+                $client->download('/tree/a.txt', $this->local('a.txt'));
+            }
+        };
+        $client->setLogger($logger);
+
+        try {
+            $client->makeDirectory('/x/y/z', recursive: true);
+            self::fail('expected RemoteFilesystemException');
+        } catch (RemoteFilesystemException) {
+        }
+
+        self::assertSame(3, $this->sessions);
+        self::assertSame(['sftpMkdir'], $this->asked[1]);
+    }
+
     public function testConnectGivesACleanSession(): void
     {
         $client = $this->client();
@@ -703,7 +848,7 @@ final class RequestTimeoutTest extends TestCase
         };
         $this->sessions = 0;
         $this->opening = [];
-        $this->lost = 0;
+        $this->lost = [];
         $this->meanwhile = null;
     }
 
@@ -727,10 +872,10 @@ final class RequestTimeoutTest extends TestCase
         return $retries === 0 ? new NoRetryPolicy() : new ExponentialBackoffRetryPolicy($retries, 1, 1, 0.0);
     }
 
-    /** The `$nth` request over the first session from now on gets no answer, for `$wait` nanoseconds. */
-    private function lose(int $nth, int $wait = self::LIMIT * self::SECOND): void
+    /** The `$nth` request over `$session` from now on gets no answer, for `$wait` nanoseconds. */
+    private function lose(int $nth, int $wait = self::LIMIT * self::SECOND, int $session = 1): void
     {
-        $this->lost = $nth;
+        $this->lost[$session] = $nth;
         $this->wait = $wait;
     }
 
@@ -740,13 +885,53 @@ final class RequestTimeoutTest extends TestCase
         FakeSftpStreamWrapper::$deadHandles = [];
         $this->asked[$session][] = $name;
         FakeClock::pass($this->requestsTake);
-        if ($session === 1 && \count($this->asked[1]) === $this->lost) {
-            FakeSftpStreamWrapper::$deadHandles[1] = true;
+        if (\count($this->asked[$session]) === ($this->lost[$session] ?? 0)) {
             FakeClock::pass($this->wait);
             if ($this->meanwhile !== null) {
                 ($this->meanwhile)();
             }
+            // Only now: the handler's own requests clear the dead handles.
+            FakeSftpStreamWrapper::$deadHandles[$session] = true;
         }
+    }
+
+    /**
+     * A stream of the caller's on the fake clock: the local file `$name`,
+     * opened through the stream wrapper as if on a server `local`. Its `$nth`
+     * `$operation` (`read` or `write`) takes the whole limit, and then fails
+     * unless `$fails` is false.
+     *
+     * @return resource
+     */
+    private function slowLocal(string $name, string $mode, string $operation, int $nth, bool $fails = true): mixed
+    {
+        $server = FakeSftpStreamWrapper::$beforeCall;
+        self::assertNotNull($server);
+        $seen = 0;
+        FakeSftpStreamWrapper::$beforeCall = static function (string $call, string $uri) use (
+            $server,
+            $operation,
+            $nth,
+            $fails,
+            &$seen,
+        ): void {
+            if (parse_url($uri, PHP_URL_HOST) !== 'local') {
+                $server($call, $uri);
+
+                return;
+            }
+            FakeSftpStreamWrapper::$deadHandles = [];
+            if ($call === $operation && ++$seen === $nth) {
+                FakeClock::pass(self::LIMIT * self::SECOND);
+                if ($fails) {
+                    FakeSftpStreamWrapper::$deadHandles['local'] = true;
+                }
+            }
+        };
+        $stream = fopen('ssh2.sftp://local/local/' . $name, $mode);
+        self::assertIsResource($stream);
+
+        return $stream;
     }
 
     /**

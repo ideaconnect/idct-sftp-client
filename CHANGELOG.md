@@ -642,7 +642,7 @@
 ### Improvements
 
 * `SftpClient::setRequestTimeout()` ends the wait for a server that stops
-  answering while its connection stays open (#116). Every call blocked
+  answering while its connection stays open (#116, #121). Every call blocked
   without end there: `connect()`'s `timeoutSeconds` covers only the TCP
   connect, and the retry policy saw no failure. With a limit set the
   request fails, and a retried call goes on over a new session.
@@ -652,7 +652,11 @@
     `ConfigurationException`, and the library's floor stays at 1.4.
   - The limit is for each request, not for a whole call, and a call can
     take several times the value before it ends. The README names 10
-    seconds as the lowest value for a slow line.
+    seconds as the lowest value for a slow line. The highest value is
+    2147482 seconds, about 24 days.
+  - The time a transfer spends on the local file or stream does not count.
+    SCP is the exception: ext-ssh2 reads and writes the local file inside
+    one call.
   - After a request without an answer the session counts as dropped, and
     nothing is asked over it any more, also when the server comes back.
     libssh2 gives a late answer to the next request of the same kind:
