@@ -49,8 +49,8 @@ final class FakeSftpStreamWrapper
     public static bool $createsParents = true;
 
     /**
-     * Runs before each `lstat`, `stat`, `opendir`, `readdir`, `open` and
-     * `read`, with that name and the URI. A test ends the session from it
+     * Runs before each `lstat`, `stat`, `opendir`, `readdir`, `open`, `read`
+     * and `write`, with that name and the URI. A test ends the session from it
      * (see {@see $deadHandles}) at the call it picks; that call then fails
      * already. It runs before an open stream's `fstat` as well, and as
      * `openAnswer` once an open has reached the file.
@@ -147,7 +147,7 @@ final class FakeSftpStreamWrapper
         if ($this->handle === false) {
             return 0;
         }
-        if (self::isDead($this->openedUri) || isset(self::$writeFailures[$this->openedUri])) {
+        if (self::fails('write', $this->openedUri) || isset(self::$writeFailures[$this->openedUri])) {
             // Returning 0 (less than $data length) signals "no progress" to
             // stream_copy_to_stream and aborts the copy with false.
             return 0;

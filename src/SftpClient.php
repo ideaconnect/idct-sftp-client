@@ -152,6 +152,21 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     /** TCP probe timeout from the last connect(); `null` means no pre-probe. */
     private ?int $timeoutSeconds = null;
 
+    /** Limit for each request of the next session in seconds, see {@see setRequestTimeout()}; `null` means none. */
+    private ?int $requestTimeout = null;
+
+    /** The limit the current session was opened with; `null` means none. */
+    private ?int $sessionTimeout = null;
+
+    /**
+     * SFTP handle on which a request got no answer within the limit. The
+     * answer can still come, and libssh2 then gives it to the next request
+     * of the same kind, so {@see ask()} sends nothing over it any more.
+     *
+     * @var resource|null
+     */
+    private mixed $silentSftp = null;
+
     /**
      * Expected host-key digest to match against on connect, normalised by
      * {@see normaliseExpectedFingerprint()} (lowercase hex for `Hex`, the
@@ -344,6 +359,51 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     public function getChunkSize(): int
     {
         return $this->chunkSize;
+    }
+
+    /**
+     * Give up a request that the server does not answer within `$seconds`.
+     * `null` (the default) waits without end. A new value holds from the
+     * next session on, so set it before {@see connect()}. Needs ext-ssh2
+     * 1.5.0 or later.
+     *
+     * The limit is for each request, not for a whole call: a transfer goes
+     * on for as long as each packet of about 30 KB gets through in time. A
+     * wait can end up to a second late, and a call can wait several times
+     * before it ends.
+     *
+     * A session on which a request got no answer counts as dropped, because
+     * a late answer would be taken for the answer to a later request. A
+     * retried call opens a new session by itself. The other calls fail
+     * until one did, or until {@see connect()}.
+     *
+     * Two waits have no limit: the SSH handshake inside {@see connect()},
+     * and the output of the command that a
+     * {@see \IDCT\Networking\Ssh\Checksum\ShellSumRemoteHasher} runs.
+     *
+     * @throws ConfigurationException when `$seconds` is less than 1, or the
+     *         loaded ext-ssh2 has no `ssh2_set_timeout()`.
+     */
+    public function setRequestTimeout(?int $seconds): self
+    {
+        if ($seconds !== null && $seconds < 1) {
+            throw new ConfigurationException(\sprintf('The request timeout must be >= 1 second; got %d.', $seconds));
+        }
+        if ($seconds !== null && ! $this->ssh2->supportsTimeout()) {
+            throw new ConfigurationException(
+                'A request timeout is not available with the loaded ext-ssh2: it needs ssh2_set_timeout(), '
+                . 'which ext-ssh2 has from 1.5.0 on.',
+            );
+        }
+        $this->requestTimeout = $seconds;
+
+        return $this;
+    }
+
+    /** The limit given to {@see setRequestTimeout()}, or `null` when there is none. */
+    public function getRequestTimeout(): ?int
+    {
+        return $this->requestTimeout;
     }
 
     /** {@inheritDoc} */
@@ -561,6 +621,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $fingerprintEncoding = $this->fingerprintEncoding;
         $knownHostsFile = $this->knownHostsFile;
         $onUnknownHost = $this->onUnknownHost;
+        $requestTimeout = $this->requestTimeout;
         if ($credentials === null || $host === null || $port === null) {
             throw new ConfigurationException('doConnect() called without a prepared connection scope; this is an internal invariant violation.');
         }
@@ -581,6 +642,9 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             $this->log('error', 'SSH connect failed (transport)');
 
             throw new ConnectionException(\sprintf('Could not connect to %s:%d.', $host, $port));
+        }
+        if ($requestTimeout !== null) {
+            $this->ssh2->setTimeout($session, $requestTimeout);
         }
         if ($closes !== $this->closes) {
             // Before the host key check and the login: neither is due any more.
@@ -630,7 +694,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             $this->verifyAgainstKnownHosts($session, $host, $port, $knownHostsFile, $onUnknownHost);
         }
 
-        $this->authorize($session, $credentials);
+        $this->authorize($session, $credentials, $requestTimeout);
 
         $sftp = $this->ssh2->sftp($session);
         if ($sftp === false) {
@@ -645,6 +709,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         if ($closes === $this->closes) {
             $this->sshSession = $session;
             $this->sftp = $sftp;
+            $this->sessionTimeout = $requestTimeout;
             $this->loginDirectory = null;
             $this->log('info', 'SSH connect ok');
 
@@ -763,6 +828,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function endClosedSessions(): void
     {
+        // Before the disconnects: the handle would outlive its session.
+        if ($this->silentSftp !== $this->sftp) {
+            $this->silentSftp = null;
+        }
         while (($closed = array_shift($this->closedSessions)) !== null) {
             [$session, $scope] = $closed;
 
@@ -831,7 +900,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         try {
             $this->requireSftp(); // the listener can have closed the client
-            $remoteStream = @fopen($remoteUri, 'rb');
+            $remoteStream = $this->ask($sftp, static fn(): mixed => @fopen($remoteUri, 'rb'));
             if ($remoteStream === false) {
                 throw new TransferException('Unable to open remote file: ' . $remoteFilePath);
             }
@@ -843,13 +912,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 }
 
                 try {
-                    StreamCopier::copy(
+                    $this->copy(
+                        $sftp,
                         $remoteStream,
                         $localStream,
-                        $this->chunkSize,
                         $progress,
                         'Failed to copy remote stream to local file: ' . $savePath,
-                        $this->requireSftp(...),
                     );
                 } finally {
                     fclose($localStream);
@@ -965,19 +1033,18 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
 
             try {
-                $remoteStream = @fopen($remoteUri, 'wb');
+                $remoteStream = $this->ask($sftp, static fn(): mixed => @fopen($remoteUri, 'wb'));
                 if ($remoteStream === false) {
                     throw new TransferException('Unable to open remote file for writing: ' . $writePath);
                 }
 
                 try {
-                    $sent = StreamCopier::copy(
+                    $sent = $this->copy(
+                        $sftp,
                         $localStream,
                         $remoteStream,
-                        $this->chunkSize,
                         $progress,
                         'Failed to copy local stream to remote file: ' . $writePath,
-                        $this->requireSftp(...),
                     );
                 } finally {
                     fclose($remoteStream);
@@ -1103,20 +1170,19 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         try {
             $this->requireSftp(); // the listener can have closed the client
-            $remoteStream = @fopen($remoteUri, 'wb');
+            $remoteStream = $this->ask($sftp, static fn(): mixed => @fopen($remoteUri, 'wb'));
             if ($remoteStream === false) {
                 throw new TransferException('Unable to open remote file for writing: ' . $writePath);
             }
 
             try {
                 $copyBegan = true;
-                $copied = StreamCopier::copy(
+                $copied = $this->copy(
+                    $sftp,
                     $stream,
                     $remoteStream,
-                    $this->chunkSize,
                     $progress,
                     'Failed to copy local stream to remote file: ' . $writePath,
-                    $this->requireSftp(...),
                 );
             } finally {
                 fclose($remoteStream);
@@ -1252,20 +1318,19 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         try {
             $this->requireSftp(); // the listener can have closed the client
-            $remoteStream = @fopen($remoteUri, 'rb');
+            $remoteStream = $this->ask($sftp, static fn(): mixed => @fopen($remoteUri, 'rb'));
             if ($remoteStream === false) {
                 throw new TransferException('Unable to open remote file: ' . $remoteFilePath);
             }
 
             try {
                 $copyBegan = true;
-                $copied = StreamCopier::copy(
+                $copied = $this->copy(
+                    $sftp,
                     $remoteStream,
                     $stream,
-                    $this->chunkSize,
                     $progress,
                     'Failed to copy remote stream to caller stream for: ' . $remoteFilePath,
-                    $this->requireSftp(...),
                 );
             } finally {
                 fclose($remoteStream);
@@ -1336,7 +1401,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         // at the existing partial. Missing → start at 0 (this becomes a fresh
         // upload).
         if ($offset === null) {
-            $stat = $this->ssh2->sftpStat($sftp, $partialPath);
+            $stat = $this->ask($sftp, fn(): array|false => $this->ssh2->sftpStat($sftp, $partialPath));
             $offset = ($stat !== false && isset($stat['size'])) ? $stat['size'] : 0;
         }
         if ($offset < 0) {
@@ -1389,7 +1454,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 // `wb` when $offset == 0 (fresh partial, overwrites any
                 // stale one from a previous attempt).
                 $partialMode = $offset > 0 ? 'r+b' : 'wb';
-                $remoteStream = @fopen($partialUri, $partialMode);
+                $remoteStream = $this->ask($sftp, static fn(): mixed => @fopen($partialUri, $partialMode));
                 if ($remoteStream === false) {
                     throw new TransferException('Unable to open remote file for writing: ' . $partialPath);
                 }
@@ -1404,7 +1469,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         // resume then goes on unchecked; where bytes are left
                         // to copy, a dead session fails the write, which is
                         // retried.
-                        $partialStat = fstat($remoteStream);
+                        $partialStat = $this->ask($sftp, static fn(): array|false => fstat($remoteStream));
                         if ($partialStat !== false) {
                             if ($offset > $partialStat['size']) {
                                 throw new ConfigurationException(\sprintf(
@@ -1426,13 +1491,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                         }
                         StreamCopier::seekOrThrow($remoteStream, $offset, 'remote partial', $partialPath);
                     }
-                    StreamCopier::copy(
+                    $this->copy(
+                        $sftp,
                         $localStream,
                         $remoteStream,
-                        $this->chunkSize,
                         $progress,
                         'Failed to copy local stream to remote file: ' . $partialPath,
-                        $this->requireSftp(...),
                     );
                 } finally {
                     fclose($remoteStream);
@@ -1587,7 +1651,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         try {
             $this->requireSftp(); // the listener can have closed the client
             $remoteUri = $this->remoteStreamUri($sftp, $remoteFilePath);
-            $remoteStream = @fopen($remoteUri, 'rb');
+            $remoteStream = $this->ask($sftp, static fn(): mixed => @fopen($remoteUri, 'rb'));
             if ($remoteStream === false) {
                 throw new TransferException('Unable to open remote file: ' . $remoteFilePath);
             }
@@ -1615,13 +1679,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                             $savePath,
                         ));
                     }
-                    StreamCopier::copy(
+                    $this->copy(
+                        $sftp,
                         $remoteStream,
                         $localStream,
-                        $this->chunkSize,
                         $progress,
                         'Failed to copy remote stream to local file: ' . $savePath,
-                        $this->requireSftp(...),
                     );
                 } finally {
                     fclose($localStream);
@@ -1673,9 +1736,10 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private function cleanupPartial(string $partialPath): void
     {
         try {
+            $sftp = $this->requireSftp();
             // ext-ssh2 answers false to a refused delete, to a file that is
             // not there (its open was refused) and on a dead session.
-            if ($this->ssh2->sftpUnlink($this->requireSftp(), $partialPath)
+            if ($this->ask($sftp, fn(): bool => $this->ssh2->sftpUnlink($sftp, $partialPath))
                 || $this->statRemote($partialPath) === false) {
                 return;
             }
@@ -1775,7 +1839,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         // Kept in a variable: the same call is made again below, and PHPStan
         // would otherwise carry this result over to it.
-        $renamed = $this->ssh2->sftpRename($sftp, $partialPath, $finalPath);
+        $renamed = $this->ask($sftp, fn(): bool => $this->ssh2->sftpRename($sftp, $partialPath, $finalPath));
         if ($renamed) {
             return true;
         }
@@ -1799,14 +1863,14 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $dropped = $failure . '; the session dropped while the existing file was being replaced. If ' . $backupPath
             . ' exists it is the original, and a file at ' . $finalPath . ' is the new one;'
             . ' otherwise the original is at ' . $finalPath;
-        if (! $this->ssh2->sftpRename($sftp, $finalPath, $backupPath)) {
+        if (! $this->ask($sftp, fn(): bool => $this->ssh2->sftpRename($sftp, $finalPath, $backupPath))) {
             throw new TransferException($this->answers($sftp)
                 ? $failure . '; moving the existing file aside failed too, nothing was replaced'
                 : $dropped);
         }
 
-        if (! $this->ssh2->sftpRename($sftp, $partialPath, $finalPath)) {
-            if ($this->ssh2->sftpRename($sftp, $backupPath, $finalPath)) {
+        if (! $this->ask($sftp, fn(): bool => $this->ssh2->sftpRename($sftp, $partialPath, $finalPath))) {
+            if ($this->ask($sftp, fn(): bool => $this->ssh2->sftpRename($sftp, $backupPath, $finalPath))) {
                 throw new TransferException($failure . ' after the existing file was moved aside; the original was restored');
             }
 
@@ -1819,7 +1883,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         }
 
         try {
-            $removed = $this->ssh2->sftpUnlink($sftp, $backupPath);
+            $removed = $this->ask($sftp, fn(): bool => $this->ssh2->sftpUnlink($sftp, $backupPath));
             $reason = $removed || $this->answers($sftp)
                 ? 'the server refused to delete it'
                 : 'the session dropped before the server answered';
@@ -1896,7 +1960,16 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 $algo,
             ));
         }
-        $remoteHex = $hasher->hash($this, $hashedPath ?? $remotePath);
+
+        try {
+            $remoteHex = $hasher->hash($this, $hashedPath ?? $remotePath);
+        } finally {
+            // ext-ssh2 takes the limit off a session when the output of a
+            // command is read, as ShellSumRemoteHasher does.
+            if ($this->sshSession !== null && $this->sessionTimeout !== null) {
+                $this->ssh2->setTimeout($this->sshSession, $this->sessionTimeout);
+            }
+        }
         if (! hash_equals(strtolower($localHex), strtolower($remoteHex))) {
             return new TransferException(\sprintf(
                 'Checksum mismatch (%s) for %s: local=%s remote=%s',
@@ -1931,6 +2004,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private function doScpDownload(string $remoteFilePath, ?string $localFileName): true
     {
         $session = $this->requireSession();
+        $sftp = $this->requireSftp();
 
         if ($this->statRemote($remoteFilePath) === false) {
             throw new TransferException('Remote file does not exist or no permissions to read: ' . $remoteFilePath);
@@ -1944,7 +2018,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ]);
         $started = microtime(true);
 
-        if (! $this->ssh2->scpRecv($session, $remoteFilePath, $savePath)) {
+        if (! $this->ask($sftp, fn(): bool => $this->ssh2->scpRecv($session, $remoteFilePath, $savePath))) {
             throw new TransferException('Could not SCP-download file: ' . $remoteFilePath);
         }
 
@@ -1973,6 +2047,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private function doScpUpload(string $localFilePath, ?string $remoteFileName): true
     {
         $session = $this->requireSession();
+        $sftp = $this->requireSftp();
 
         if (! is_file($localFilePath)) {
             throw new TransferException('Local file does not exist or is not readable: ' . $localFilePath);
@@ -1989,7 +2064,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         ]);
         $started = microtime(true);
 
-        if (! $this->ssh2->scpSend($session, $localFilePath, $savePath, 0o644)) {
+        if (! $this->ask($sftp, fn(): bool => $this->ssh2->scpSend($session, $localFilePath, $savePath, 0o644))) {
             throw new TransferException('Could not SCP-upload file: ' . $localFilePath);
         }
 
@@ -2014,11 +2089,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $sftp = $this->requireSftp();
         $fullPath = PathValidator::joinRemote($this->remotePrefix, $remoteFilePath);
 
-        if ($this->ssh2->sftpStat($sftp, $fullPath) === false) {
+        if ($this->ask($sftp, fn(): array|false => $this->ssh2->sftpStat($sftp, $fullPath)) === false) {
             throw new RemoteFilesystemException('Remote file does not exist or no permissions to read: ' . $fullPath);
         }
 
-        if (! $this->ssh2->sftpUnlink($sftp, $fullPath)) {
+        if (! $this->ask($sftp, fn(): bool => $this->ssh2->sftpUnlink($sftp, $fullPath))) {
             throw new RemoteFilesystemException('Unable to remove remote file: ' . $fullPath);
         }
 
@@ -2040,11 +2115,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $from = PathValidator::joinRemote($this->remotePrefix, $remoteFilePath);
         $to = PathValidator::joinRemote($this->remotePrefix, $newRemoteFilePath);
 
-        if ($this->ssh2->sftpStat($sftp, $from) === false) {
+        if ($this->ask($sftp, fn(): array|false => $this->ssh2->sftpStat($sftp, $from)) === false) {
             throw new RemoteFilesystemException('Remote source does not exist or no permissions to read: ' . $from);
         }
 
-        if (! $this->ssh2->sftpRename($sftp, $from, $to)) {
+        if (! $this->ask($sftp, fn(): bool => $this->ssh2->sftpRename($sftp, $from, $to))) {
             throw new RemoteFilesystemException(\sprintf('Unable to rename %s to %s.', $from, $to));
         }
 
@@ -2071,13 +2146,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $sftp = $this->requireSftp();
         $uri = $this->remoteStreamUri($sftp, $remotePath);
 
-        if (@stat($uri) === false) {
+        if ($this->ask($sftp, static fn(): array|false => @stat($uri)) === false) {
             $this->assertSessionAlive();
 
             throw new RemoteFilesystemException('Remote directory does not exist or no permissions to read: ' . $remotePath);
         }
 
-        $handle = @opendir($uri);
+        $handle = $this->ask($sftp, static fn(): mixed => @opendir($uri));
         if ($handle === false) {
             $this->assertSessionAlive();
 
@@ -2087,7 +2162,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $files = [];
 
         try {
-            while (($entry = readdir($handle)) !== false) {
+            while (($entry = $this->ask($sftp, static fn(): string|false => readdir($handle))) !== false) {
                 $this->requireSftp(); // a signal handler can have closed the client
                 if (! $includeDotEntries && ($entry === '.' || $entry === '..')) {
                     continue;
@@ -2115,7 +2190,11 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     {
         PathValidator::validateRemotePath($remotePath);
 
-        $result = $this->running(fn(): array|false => $this->ssh2->sftpStat($this->requireSftp(), $remotePath));
+        $result = $this->running(function () use ($remotePath): array|false {
+            $sftp = $this->requireSftp();
+
+            return $this->ask($sftp, fn(): array|false => $this->ssh2->sftpStat($sftp, $remotePath));
+        });
         if ($result === false) {
             throw new RemoteFilesystemException('Unable to stat remote path: ' . $remotePath);
         }
@@ -2128,7 +2207,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     {
         PathValidator::validateRemotePath($path);
 
-        if (! $this->running(fn(): bool => $this->ssh2->sftpMkdir($this->requireSftp(), $path, $mode, $recursive))) {
+        if (! $this->running(fn(): bool => $this->createRemoteDirectory($path, $mode, $recursive))) {
             throw new RemoteFilesystemException('Unable to create remote directory: ' . $path);
         }
 
@@ -2142,7 +2221,12 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     {
         PathValidator::validateRemotePath($path);
 
-        if (! $this->running(fn(): bool => $this->ssh2->sftpRmdir($this->requireSftp(), $path))) {
+        $removed = $this->running(function () use ($path): bool {
+            $sftp = $this->requireSftp();
+
+            return $this->ask($sftp, fn(): bool => $this->ssh2->sftpRmdir($sftp, $path));
+        });
+        if (! $removed) {
             throw new RemoteFilesystemException('Unable to remove remote directory: ' . $path);
         }
 
@@ -2424,7 +2508,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     {
         return $this->retry('uploadDirectory', function () use ($path, $recursive): bool {
             if ($this->statRemote($path) !== false
-                || $this->ssh2->sftpMkdir($this->requireSftp(), $path, 0o755, $recursive)) {
+                || $this->createRemoteDirectory($path, 0o755, $recursive)) {
                 return true;
             }
             $this->assertSessionAlive();
@@ -2540,7 +2624,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $this->log('debug', 'SFTP remove directory tree start', ['remote' => $remoteDir]);
         $this->removeTreeRecurse($sftp, $remoteDir);
 
-        if (! $this->ssh2->sftpRmdir($sftp, $remoteDir)) {
+        if (! $this->ask($sftp, fn(): bool => $this->ssh2->sftpRmdir($sftp, $remoteDir))) {
             throw new RemoteFilesystemException(
                 'removeDirectoryTree(): unable to remove remote directory ' . $remoteDir,
             );
@@ -2683,7 +2767,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             }
             if ($type === EntryType::Directory) {
                 $this->removeTreeRecurse($sftp, $path);
-                if (! $this->ssh2->sftpRmdir($sftp, $path)) {
+                if (! $this->ask($sftp, fn(): bool => $this->ssh2->sftpRmdir($sftp, $path))) {
                     throw new RemoteFilesystemException(
                         'removeDirectoryTree(): unable to remove remote directory ' . $path,
                     );
@@ -2692,7 +2776,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 continue;
             }
             // Files, symlinks, other — all go through sftpUnlink.
-            if (! $this->ssh2->sftpUnlink($sftp, $path)) {
+            if (! $this->ask($sftp, fn(): bool => $this->ssh2->sftpUnlink($sftp, $path))) {
                 throw new RemoteFilesystemException(
                     'removeDirectoryTree(): unable to remove remote entry ' . $path,
                 );
@@ -2844,7 +2928,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $sftp = $this->requireSftp();
         $uri = $this->remoteStreamUri($sftp, $remotePath);
         clearstatcache(true, $uri);
-        $stat = @lstat($uri);
+        $stat = $this->ask($sftp, static fn(): array|false => @lstat($uri));
         if ($stat === false) {
             // lstat unsupported or path gone — fall back to the SFTP stat
             // which always follows symlinks. We'll mis-classify a symlink
@@ -2889,7 +2973,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         }
         clearstatcache(true, $uri);
 
-        return @file_exists($uri);
+        return $this->ask($sftp, static fn(): bool => @file_exists($uri));
     }
 
     /** {@inheritDoc} */
@@ -2904,7 +2988,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             // Cheap liveness probe: stat the SFTP root. The adapter already
             // @-suppresses warnings, so a torn-down peer returns false rather
             // than throwing — matches the contract that ping() NEVER raises.
-            return $this->ssh2->sftpStat($sftp, '/') !== false;
+            return $this->ask($sftp, fn(): array|false => $this->ssh2->sftpStat($sftp, '/')) !== false;
         });
     }
 
@@ -2940,6 +3024,114 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     }
 
     /**
+     * Sends one request over `$sftp` and returns its answer: false when it
+     * was refused, and as on a dropped session when no answer came within
+     * the limit of {@see setRequestTimeout()}. After that every request over
+     * `$sftp` is false without being sent.
+     *
+     * @template T
+     * @param resource $sftp
+     * @param \Closure(): T $request exactly one request: two would share the time
+     * @return T|false
+     */
+    private function ask(mixed $sftp, \Closure $request): mixed
+    {
+        if ($sftp === $this->silentSftp) {
+            return false;
+        }
+        $limit = $this->sessionTimeout;
+        $started = hrtime(true);
+        $answer = $request();
+        if ($answer === false && self::tookTheLimit($started, $limit)) {
+            $this->giveUp($sftp);
+        }
+
+        return $answer;
+    }
+
+    /**
+     * ext-ssh2 returns false for "no" and for "no answer" alike. libssh2
+     * gives a request up only after the whole limit, so the time tells them
+     * apart. A refusal that took as long reads as no answer.
+     *
+     * @param int $started `hrtime()` right before the request
+     */
+    private static function tookTheLimit(int $started, ?int $limit): bool
+    {
+        return $limit !== null && hrtime(true) - $started >= $limit * 1_000_000_000;
+    }
+
+    /** @param resource $sftp */
+    private function giveUp(mixed $sftp): void
+    {
+        $this->silentSftp = $sftp;
+        $this->log('warning', 'SSH session gave no answer in time, it is not used any more');
+    }
+
+    /**
+     * {@see StreamCopier::copy()} between a local stream and one over
+     * `$sftp`, where each chunk counts as one request of {@see ask()}.
+     *
+     * @param resource $sftp
+     * @param resource $from
+     * @param resource $to
+     * @return int<0, max>
+     *
+     * @throws ConnectionException the client was closed, or `$sftp` got no answer before
+     */
+    private function copy(
+        mixed $sftp,
+        mixed $from,
+        mixed $to,
+        ?ProgressListenerInterface $progress,
+        string $failureMessage,
+    ): int {
+        $limit = $this->sessionTimeout;
+        $started = hrtime(true);
+        $beforeRead = function () use ($sftp, &$started): void {
+            $this->requireSftp(); // the listener can have closed the client
+            if ($sftp === $this->silentSftp) {
+                throw new ConnectionException('The SSH session dropped: the server did not answer in time.');
+            }
+            $started = hrtime(true);
+        };
+
+        try {
+            return StreamCopier::copy($from, $to, $this->chunkSize, $progress, $failureMessage, $beforeRead);
+        } catch (TransferException $e) {
+            if (self::tookTheLimit($started, $limit)) {
+                $this->giveUp($sftp);
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Creates `$path`, and with `$recursive` the directories above it.
+     *
+     * For a recursive call ext-ssh2 sends one request for each level and
+     * returns the last answer only. Under a limit each level is asked for
+     * here: the late answer to one would be taken for the answer to the next.
+     *
+     * @return bool false when the server refused `$path`, or did not answer
+     */
+    private function createRemoteDirectory(string $path, int $mode, bool $recursive): bool
+    {
+        $sftp = $this->requireSftp();
+        if ($recursive && $this->sessionTimeout !== null) {
+            $recursive = false;
+            $last = \strlen($path) - 1;
+            for ($end = strpos($path, '/', 1); $end !== false && $end < $last; $end = strpos($path, '/', $end + 1)) {
+                // Refused for each one that is there already, so the answer says nothing.
+                $this->ask($sftp, fn(): bool => $this->ssh2->sftpMkdir($sftp, substr($path, 0, $end), $mode, false));
+            }
+        }
+
+        return $this->ask($sftp, fn(): bool => $this->ssh2->sftpMkdir($sftp, $path, $mode, $recursive));
+    }
+
+    /**
      * Whether the server still answers over `$sftp`.
      *
      * Asks for the login directory, which every session has. Not
@@ -2949,7 +3141,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function answers(mixed $sftp): bool
     {
-        return $this->ssh2->sftpRealpath($sftp, '.') !== false;
+        return $this->ask($sftp, fn(): string|false => $this->ssh2->sftpRealpath($sftp, '.')) !== false;
     }
 
     /**
@@ -2974,7 +3166,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function statRemote(string $remotePath): array|false
     {
-        $stat = $this->ssh2->sftpStat($this->requireSftp(), $remotePath);
+        $sftp = $this->requireSftp();
+        $stat = $this->ask($sftp, fn(): array|false => $this->ssh2->sftpStat($sftp, $remotePath));
         if ($stat === false) {
             $this->assertSessionAlive();
         }
@@ -2990,7 +3183,8 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      */
     private function resolveRemote(string $remotePath): ?string
     {
-        $resolved = $this->ssh2->sftpRealpath($this->requireSftp(), $remotePath);
+        $sftp = $this->requireSftp();
+        $resolved = $this->ask($sftp, fn(): string|false => $this->ssh2->sftpRealpath($sftp, $remotePath));
         // ext-ssh2 1.4.1 can answer '' rather than false to a refused request.
         if ($resolved === false || ! str_starts_with($resolved, '/')) {
             $this->assertSessionAlive();
@@ -3020,7 +3214,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
 
         $loginDirectory = $this->loginDirectory;
         if ($loginDirectory === null) {
-            $resolved = $this->ssh2->sftpRealpath($sftp, '.');
+            $resolved = $this->ask($sftp, fn(): string|false => $this->ssh2->sftpRealpath($sftp, '.'));
             if ($resolved === false || ! str_starts_with($resolved, '/')) {
                 $this->log('error', 'SFTP login directory could not be resolved', ['remote' => $path]);
 
@@ -3177,6 +3371,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
                 if (! $connect && ! $this->ping() && $session === $this->sshSession) {
                     $this->sftp = null;
                     $this->sshSession = null;
+                    $this->silentSftp = null;
                     $connect = true;
                     $this->log('warning', 'session looks dead, reconnecting');
                 }
@@ -3195,9 +3390,13 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
      * The dispatcher owns the ssh2_auth_* call selection; this method
      * owns the side effects.
      *
+     * A login that the server did not answer within `$requestTimeout` is an
+     * `AuthenticationException` too: the server can still count it as a
+     * failed one, so it must not be repeated.
+     *
      * @param resource $session
      */
-    private function authorize(mixed $session, CredentialsInterface $credentials): void
+    private function authorize(mixed $session, CredentialsInterface $credentials, ?int $requestTimeout): void
     {
         $username = $credentials->getUsername();
         $mode = $credentials->getMode();
@@ -3208,10 +3407,30 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         // against accidental account lockout when the CALLER retries.
         $this->authRateLimiter?->beforeAuth($host, $port, $username);
 
+        $started = hrtime(true);
         $ok = AuthDispatcher::dispatch($session, $credentials, $this->ssh2);
+        $unanswered = self::tookTheLimit($started, $requestTimeout);
+        if ($ok && $unanswered) {
+            // ext-ssh2 also says yes when the first request of a login with
+            // a password got no answer. Such a session gets no subsystem.
+            $ok = $this->ssh2->sftp($session) !== false;
+        }
 
         if (! $ok) {
             $this->authRateLimiter?->recordFailure($host, $port, $username);
+            if ($unanswered) {
+                $this->log('error', 'SSH authentication got no answer', [
+                    'user' => $username,
+                    'mode' => $mode->name,
+                ]);
+
+                throw new AuthenticationException(\sprintf(
+                    'SSH authentication for user "%s" using %s mode got no answer within %d s.',
+                    $username,
+                    $mode->name,
+                    $requestTimeout,
+                ));
+            }
             $this->log('notice', 'SSH authentication rejected', [
                 'user' => $username,
                 'mode' => $mode->name,
