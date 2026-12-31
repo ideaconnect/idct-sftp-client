@@ -48,10 +48,10 @@ require_once __DIR__ . '/Support/hrtime.php';
  *
  * libssh2 gives the late answer to the next request of the same kind, so a
  * session on which one request got no answer must not be asked anything
- * again. The fake server here loses exactly one request, the one that
- * {@see lose()} picks: that one takes the whole limit on {@see FakeClock} and
- * fails, and every later one would be answered. What the client still asks
- * over that session is in {@see $asked}.
+ * again. The fake server here loses the requests that {@see lose()} picks,
+ * one for each session at most: such a request takes the whole limit on
+ * {@see FakeClock} and fails, and every later one would be answered. What the
+ * client still asks over a session is in {@see $asked}.
  */
 #[CoversClass(SftpClient::class)]
 #[CoversClass(StreamCopier::class)]
