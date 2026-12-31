@@ -529,6 +529,7 @@ final class RequestTimeoutTest extends TestCase
         yield 'relative' => ['x/y', true, self::LIMIT, [['x', false], ['x/y', false]]];
         yield 'one level' => ['/x', true, self::LIMIT, [['/x', false]]];
         yield 'one letter' => ['x', true, self::LIMIT, [['x', false]]];
+        yield 'two slashes' => ['/x//y', true, self::LIMIT, [['/x', false], ['/x/', false], ['/x//y', false]]];
         yield 'with a slash at the end' => ['/x/y/', true, self::LIMIT, [['/x', false], ['/x/y/', false]]];
         yield 'not recursive' => ['/x/y', false, self::LIMIT, [['/x/y', false]]];
         yield 'without a limit' => ['/x/y', true, null, [['/x/y', true]]];
@@ -536,7 +537,8 @@ final class RequestTimeoutTest extends TestCase
 
     /**
      * ext-ssh2 sends one request for each level and returns the last answer
-     * only: a level without an answer would go unseen.
+     * only: a level without an answer would go unseen. These are the paths
+     * it would ask for.
      *
      * @param list<array{string, bool}> $expected
      */
