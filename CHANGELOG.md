@@ -637,6 +637,32 @@
     shows that the file is cut off. A size mismatch is a
     `TransferException`; the docblock said `ConfigurationException`.
 
+* `connect()` with `timeoutSeconds` no longer opens a second connection
+  (#114). To see whether the port answers, it opened one of its own before
+  every attempt and closed it at once. OpenSSH 9.8 and later counts that
+  as a client that never logs in (`PerSourcePenalties`, on by default) and
+  refuses the client's address for a while when it happens too often:
+  about 17 `connect()` calls in quick succession were enough, or 20
+  processes that connect in the same moment. `connect()` then failed with
+  "Could not connect", although nothing was wrong with the login. The
+  limit now applies to the TCP connect of the SSH session itself.
+  - Who sees a change: callers that pass `timeoutSeconds`. With an IPv6
+    address as the host (`::1`) their `connect()` always failed; it
+    connects now.
+  - When the server cannot be reached the message is `Could not connect to
+    HOST:PORT (TCP connect timeout: N s).` It no longer says why
+    ("Connection refused", "Connection timed out"), since ext-ssh2 does not
+    tell. Each such attempt is also logged as `SSH connect failed
+    (transport)`, as it is without `timeoutSeconds`.
+  - The limit is set through PHP's `default_socket_timeout`, for the time
+    of the connect only. Where a script cannot change that option
+    (`php_admin_value`, or `ini_set()` in `disable_functions`), its
+    configured value is the limit and `timeoutSeconds` has no effect.
+  - A negative `timeoutSeconds` no longer falls back to
+    `default_socket_timeout`. It sets no limit of PHP's, so a host that
+    does not answer is given up only when the operating system gives up
+    (about two minutes on Linux by default).
+
 ### Improvements
 
 * `SftpClient::setRequestTimeout()` ends the wait for a server that stops

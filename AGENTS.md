@@ -162,7 +162,6 @@ signature what it touches.
 | Collaborator | Owns | Inputs |
 |---|---|---|
 | [`Transfer\StreamCopier`](src/Transfer/StreamCopier.php) | Chunked stream copy with progress emission; partial-path naming for atomic uploads; defensive seek. | `$from`, `$to`, `$chunkSize`, optional `ProgressListenerInterface`, optional `$beforeRead` closure. |
-| [`Transfer\TcpProbe`](src/Transfer/TcpProbe.php) | Pre-connect TCP reachability probe so dead hosts fail fast before libssh2's banner exchange. | `$host`, `$port`, `$timeoutSeconds`. |
 | [`KnownHosts\HostKeyVerifier`](src/KnownHosts/HostKeyVerifier.php) + [`HostKeyVerification`](src/KnownHosts/HostKeyVerification.php) | OpenSSH known_hosts file verification at connect time, TOFU append, mismatch detection. | `$session`, `$host`, `$port`, `$file`, `$onUnknownHost`, `Ssh2FunctionsInterface`. |
 | [`Auth\AuthDispatcher`](src/Auth/AuthDispatcher.php) | `AuthMode` → `ssh2_auth_*` dispatch + multi-factor "both" mode. | `$session`, `CredentialsInterface`, `Ssh2FunctionsInterface`. |
 | [`Retry\RetryClassifier`](src/Retry/RetryClassifier.php) | "Is this exception retryable?" matrix + transient-message-fragment allow-list. | `SshException`. |
@@ -239,7 +238,7 @@ src/
 │                    NoRetryPolicy, RetryClassifier
 ├── Security/        SecurityProfile
 ├── Ssh2/            Ssh2Functions, Ssh2FunctionsInterface
-├── Transfer/        StreamCopier, TcpProbe (and future collaborators)
+├── Transfer/        StreamCopier (and future collaborators)
 ├── Exception/       single-root hierarchy (SshException + 7 leaves)
 ├── SftpClient.php   (public façade + lifecycle + retry loop)
 └── SftpClientInterface.php
