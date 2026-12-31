@@ -243,6 +243,28 @@ final class SftpContext implements Context
         $this->tryConnect();
     }
 
+    #[When('/^I open and close (\d+) sessions in a row with a connect timeout of (\d+) seconds$/')]
+    public function iOpenAndCloseSessionsInARow(int $sessions, int $timeoutSeconds): void
+    {
+        // NoRetryPolicy: a retry could sit out a refusal.
+        $this->client = new SftpClient(retryPolicy: new NoRetryPolicy());
+        $this->client->setCredentials(Credentials::withPassword($this->user, $this->pass));
+
+        for ($session = 1; $session <= $sessions; $session++) {
+            try {
+                $this->client->connect($this->host, $this->port, $timeoutSeconds);
+                $this->client->close();
+            } catch (\Throwable $e) {
+                $this->lastError = new \RuntimeException(
+                    \sprintf('session %d of %d: %s', $session, $sessions, $e->getMessage()),
+                    previous: $e,
+                );
+
+                return;
+            }
+        }
+    }
+
     #[When('/^I connect requiring the SHA-1 fingerprint "([^"]+)"$/')]
     public function iConnectWithFingerprint(string $fingerprint): void
     {
