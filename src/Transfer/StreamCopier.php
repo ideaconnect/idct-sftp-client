@@ -40,6 +40,8 @@ final class StreamCopier
      * @param (\Closure(): mixed)|null $beforeRead Runs before each read, the
      *        one that meets the end of `$from` too. It stops the copy by
      *        throwing.
+     * @param (\Closure(): mixed)|null $beforeWrite Runs right before each
+     *        write, once a read gave the bytes for it.
      * @return int<0, max> total bytes copied
      *
      * @throws TransferException on any fread/fwrite failure (with the
@@ -54,6 +56,7 @@ final class StreamCopier
         ?ProgressListenerInterface $progress,
         string $failureMessage,
         ?\Closure $beforeRead = null,
+        ?\Closure $beforeWrite = null,
     ): int {
         $copied = 0;
         while (true) {
@@ -76,6 +79,9 @@ final class StreamCopier
                 }
 
                 return $copied;
+            }
+            if ($beforeWrite !== null) {
+                $beforeWrite();
             }
             $written = @fwrite($to, $buf);
             $bufLen = \strlen($buf);
