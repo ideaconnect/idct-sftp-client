@@ -81,8 +81,14 @@ final class SftpContext implements Context
     /** Toxiproxy proxy name → admin URL bookkeeping. */
     private ?string $toxiproxyName = null;
 
-    /** @var list<int> retries the client asked the policy of {@see theProxyComesBackAtRetry()} for */
+    /** @var list<int> retries the client asked the policy of {@see atRetry()} for */
     private array $retriesAsked = [];
+
+    /** Whether the loaded ext-ssh2 has no request timeout: the steps that need one then leave the line alone. */
+    private bool $requestTimeoutRefused = false;
+
+    /** How long the last upload with the listener, or the last download, took. */
+    private float $transferSeconds = 0.0;
 
     /** Set by the walk-step; consumed by the post-order assertion. */
     /** @var list<RemoteEntry>|null */
@@ -141,6 +147,8 @@ final class SftpContext implements Context
         $this->lastDownloadResult = null;
         $this->knownHostsPath = null;
         $this->retriesAsked = [];
+        $this->requestTimeoutRefused = false;
+        $this->transferSeconds = 0.0;
         // Tear down any toxiproxy proxy left over from a previous scenario.
         if ($this->toxiproxyName !== null) {
             $this->toxiproxyDelete($this->toxiproxyName);
@@ -193,6 +201,18 @@ final class SftpContext implements Context
             mkdir($parent, 0o755, true);
         }
         file_put_contents($path, $contents);
+    }
+
+    #[Given('/^I have a local file "([^"]+)" of (\d+) random bytes$/')]
+    public function iHaveALocalFileOfRandomBytes(string $name, int $bytes): void
+    {
+        file_put_contents($this->tmpDir . '/' . $name, random_bytes($bytes));
+    }
+
+    #[Then('/^the local files "([^"]+)" and "([^"]+)" are the same$/')]
+    public function theLocalFilesAreTheSame(string $one, string $other): void
+    {
+        Assert::assertFileEquals($this->tmpDir . '/' . $one, $this->tmpDir . '/' . $other);
     }
 
     #[When('/^I connect with password authentication$/')]
@@ -290,11 +310,14 @@ final class SftpContext implements Context
     #[When('/^I download "([^"]+)" to "([^"]+)"$/')]
     public function iDownload(string $remotePath, string $localName): void
     {
+        $started = microtime(true);
+
         try {
             $this->requireClient()->download($remotePath, $this->tmpDir . '/' . $localName);
         } catch (\Throwable $e) {
             $this->lastError = $e;
         }
+        $this->transferSeconds = microtime(true) - $started;
     }
 
     #[When('/^I upload "([^"]+)" to "([^"]+)" with atomic mode on$/')]
@@ -450,10 +473,16 @@ final class SftpContext implements Context
     #[Given('/^the "([^"]+)" proxy comes back at retry (\d+)$/')]
     public function theProxyComesBackAtRetry(string $name, int $retry): void
     {
-        $asked = function (int $attempt) use ($name, $retry): void {
+        $this->atRetry($retry, fn() => $this->toggleProxyEnabled($name, 'enabled'));
+    }
+
+    /** Runs `$do` when the client asks its policy, otherwise the default one, for retry `$retry`. */
+    private function atRetry(int $retry, \Closure $do): void
+    {
+        $asked = function (int $attempt) use ($retry, $do): void {
             $this->retriesAsked[] = $attempt;
             if ($attempt === $retry) {
-                $this->toggleProxyEnabled($name, 'enabled');
+                $do();
             }
         };
         $this->requireClient()->setRetryPolicy(new class ($asked) implements RetryPolicyInterface {
@@ -477,6 +506,123 @@ final class SftpContext implements Context
     public function theClientRetriedAtLeast(int $times): void
     {
         Assert::assertGreaterThanOrEqual($times, \count($this->retriesAsked));
+    }
+
+    /**
+     * Connects again through the proxy, since a new limit holds from the
+     * next session on. An ext-ssh2 before 1.5.0 has no request timeout: the
+     * setter has to say so, and the scenario goes on over a healthy line.
+     */
+    #[Given('/^the client gives up a request after (\d+) seconds?$/')]
+    public function theClientGivesUpARequestAfter(int $seconds): void
+    {
+        $client = $this->requireClient();
+        $version = (string) phpversion('ssh2');
+        if (\function_exists('ssh2_set_timeout')) {
+            echo 'ext-ssh2 ' . $version . ' has ssh2_set_timeout(): the request timeout must work.';
+            $client->setRequestTimeout($seconds)->connect($this->host, 22122);
+
+            return;
+        }
+
+        echo 'ext-ssh2 ' . $version . ' has no ssh2_set_timeout(): the request timeout must be refused.';
+        $this->requestTimeoutRefused = true;
+
+        try {
+            $client->setRequestTimeout($seconds);
+        } catch (ConfigurationException $e) {
+            Assert::assertStringContainsString('1.5.0', $e->getMessage());
+
+            return;
+        }
+        Assert::fail('expected a ConfigurationException');
+    }
+
+    /**
+     * A frozen server: from the first chunk on nothing comes back, and the
+     * connection stays open. Taking the toxic away closes that connection,
+     * so it happens at the retry, when the client is done waiting. If the
+     * client waits for longer than 20 s, toxiproxy closes the connection,
+     * so that a client without a limit fails the scenario and does not hang.
+     */
+    #[Given('/^the server behind "([^"]+)" goes silent in the middle of the upload and is back at the first retry$/')]
+    public function theServerGoesSilentInTheUpload(string $name): void
+    {
+        $freeze = $this->requestTimeoutRefused ? static fn() => null : fn() => $this->toxiproxyApi(
+            'POST',
+            '/proxies/' . $name . '/toxics',
+            json_encode([
+                'name' => 'frozen',
+                'type' => 'timeout',
+                'stream' => 'downstream',
+                'attributes' => ['timeout' => 20000],
+            ], \JSON_THROW_ON_ERROR),
+        );
+        $this->atRetry(1, fn() => $this->toxiproxyApi('DELETE', '/proxies/' . $name . '/toxics/frozen', ''));
+        $this->progressRecorder = new class ($freeze) implements ProgressListenerInterface {
+            private bool $frozen = false;
+
+            public function __construct(private readonly \Closure $freeze) {}
+
+            public function started(string $operation, ?int $totalBytes): void {}
+
+            public function progress(int $bytesDone): void
+            {
+                if (! $this->frozen) {
+                    $this->frozen = true;
+                    ($this->freeze)();
+                }
+            }
+
+            public function completed(int $bytesDone): void {}
+
+            public function failed(\Throwable $e): void {}
+        };
+    }
+
+    #[Then('/^the upload went on after the silence, and took less than (\d+) seconds$/')]
+    public function theUploadWentOnAfterTheSilence(int $seconds): void
+    {
+        Assert::assertSame($this->requestTimeoutRefused ? [] : [1], $this->retriesAsked);
+        Assert::assertLessThan($seconds, $this->transferSeconds);
+    }
+
+    #[Then('/^the download took at least (\d+) seconds$/')]
+    public function theDownloadTookAtLeast(int $seconds): void
+    {
+        Assert::assertGreaterThanOrEqual($seconds, $this->transferSeconds);
+    }
+
+    /** The answer is on its way when the client gives up, and arrives when the toxic is taken away. */
+    #[When('/^the answer to a stat of "([^"]+)" comes late over "([^"]+)"$/')]
+    public function theAnswerToAStatComesLate(string $remotePath, string $name): void
+    {
+        if ($this->requestTimeoutRefused) {
+            return;
+        }
+        $this->aLatencyToxic(60000, $name);
+
+        try {
+            $this->requireClient()->stat($remotePath);
+            Assert::fail('the stat was answered');
+        } catch (RemoteFilesystemException) {
+        }
+        $this->toxiproxyApi('DELETE', '/proxies/' . $name . '/toxics/latency-60000', '');
+    }
+
+    #[Then('/^a stat of "([^"]+)" is an error until the client has a new session$/')]
+    public function aStatIsAnErrorUntilThereIsANewSession(string $remotePath): void
+    {
+        if ($this->requestTimeoutRefused) {
+            return;
+        }
+
+        try {
+            $stat = $this->requireClient()->stat($remotePath);
+        } catch (RemoteFilesystemException) {
+            return;
+        }
+        Assert::fail('the stat returned a size of ' . $stat['size']);
     }
 
     private function toxiproxyDelete(string $name): void
@@ -611,6 +757,8 @@ final class SftpContext implements Context
     #[When('/^I upload "([^"]+)" to "([^"]+)" with the listener$/')]
     public function iUploadWithListener(string $localName, string $remotePath): void
     {
+        $started = microtime(true);
+
         try {
             /** @var ProgressListenerInterface $listener */
             $listener = $this->progressRecorder;
@@ -618,6 +766,7 @@ final class SftpContext implements Context
         } catch (\Throwable $e) {
             $this->lastError = $e;
         }
+        $this->transferSeconds = microtime(true) - $started;
     }
 
     #[Then('/^the listener observed the lifecycle started, progress, completed for "([^"]+)"$/')]
