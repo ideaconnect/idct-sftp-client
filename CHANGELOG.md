@@ -617,6 +617,26 @@
     compared with the second one's pin, or not be checked at all before
     the login.
 
+* `uploadStream()` no longer takes a source that has no data ready for
+  one that has ended (#115). A non-blocking stream gives an empty read
+  when its next bytes have not arrived yet. The client took that for the
+  end of the source, moved an empty or cut-off file into place and
+  returned normally. The call now throws `TransferException`, is not
+  retried, and moves nothing into place.
+  - Who sees a change: callers that pass a non-blocking stream whose next
+    bytes have not arrived at one of the reads, such as a socket after
+    `stream_set_blocking($stream, false)` or, with ext-ssh2 1.6.1, the
+    stream of `ssh2_exec()`. Call `stream_set_blocking($stream, true)`
+    before the upload. A non-blocking stream that has all its data and
+    has ended is sent as before.
+  - With atomic uploads off, the bytes sent so far stay at the
+    destination.
+  - The docblock, the README and `examples/07-stream-from-s3.php` name
+    `$expectedSize` for HTTP and S3 sources. PHP reports a normal end
+    when the server closes the connection early, and only a known size
+    shows that the file is cut off. A size mismatch is a
+    `TransferException`; the docblock said `ConfigurationException`.
+
 ### Improvements
 
 * `SftpClient::setRequestTimeout()` ends the wait for a server that stops

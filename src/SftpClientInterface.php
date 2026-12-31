@@ -453,6 +453,13 @@ interface SftpClientInterface
      * the remote path. Honors the atomic-uploads flag the same way as
      * {@see upload()}.
      *
+     * Pass a blocking stream. A read that finds no data ready before the
+     * end of `$stream` is a {@see \IDCT\Networking\Ssh\Exception\TransferException}
+     * and is not retried. A non-blocking stream gives such a read when its
+     * next bytes have not arrived yet: `stream_set_blocking($stream, true)`
+     * before the call avoids it. With ext-ssh2 1.6.1, the stream of
+     * `ssh2_exec()` is non-blocking until it is switched.
+     *
      * A retry starts again where `$stream` was when the call began: the
      * client seeks it back to that position. A stream that cannot seek
      * back (an HTTP or S3 body, a socket) is not retried once the
@@ -464,8 +471,15 @@ interface SftpClientInterface
      * is retried as before.
      *
      * @param resource $stream
-     * @throws TransferException stream copy / open / rename failed
-     * @throws ConfigurationException $stream is not a resource, expectedSize mismatch
+     * @param int|null $expectedSize the bytes from the current position of
+     *     `$stream` to its end. A copy of another length is a
+     *     TransferException. Give it for an HTTP or S3 body: PHP reports a
+     *     normal end when the server closes the connection early.
+     * @throws TransferException stream copy / open / rename failed, `$stream`
+     *     had no data ready before its end, or the number of bytes copied is
+     *     not `$expectedSize`
+     * @throws ConfigurationException $stream is not a resource, or
+     *     $expectedSize is negative
      * @throws ConnectionException the session was found dropped at the first rename and was
      *     not restored, or the server did not report the login directory a relative path needs
      */

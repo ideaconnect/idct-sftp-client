@@ -8,21 +8,37 @@
  *
  * This script:
  *   1. fopen()s the object's HTTP URL (non-seekable stream).
- *   2. Pipes it into SftpClient::uploadStream — chunked copy, atomic
- *      rename onto the destination.
- *   3. Downloads the destination back and prints what landed.
+ *   2. Reads the object's size from the response's Content-Length header.
+ *   3. Pipes the stream into SftpClient::uploadStream — chunked copy, atomic
+ *      rename onto the destination. The size goes in as `expectedSize`: PHP
+ *      reports a normal end when the server closes the connection early.
+ *   4. Downloads the destination back and prints what landed.
  *
  * For a real S3 source via aws/aws-sdk-php:
  *
- *     $body = $s3->getObject(['Bucket' => 'b', 'Key' => 'k'])
- *                ->get('Body');
- *     $stream = $body->detach(); // returns a PHP stream resource
- *     $client->uploadStream($stream, '/remote/dest.bin');
+ *     $object = $s3->getObject(['Bucket' => 'b', 'Key' => 'k']);
+ *     $stream = $object->get('Body')->detach(); // returns a PHP stream resource
+ *     $client->uploadStream($stream, '/remote/dest.bin', expectedSize: $object->get('ContentLength'));
  */
 
 declare(strict_types=1);
 
 require __DIR__ . '/_bootstrap.php';
+
+/** The Content-Length of an open HTTP stream, null when the response has none. */
+function idct_example_content_length(mixed $stream): ?int
+{
+    $size = null;
+    foreach (stream_get_meta_data($stream)['wrapper_data'] as $header) {
+        if (str_starts_with($header, 'HTTP/')) {
+            $size = null; // the response after a redirect: only the last one counts
+        } elseif (preg_match('/^Content-Length:\s*(\d+)\s*$/i', $header, $m) === 1) {
+            $size = (int) $m[1];
+        }
+    }
+
+    return $size;
+}
 
 $s3Url = getenv('S3_URL') !== false
     ? (string) getenv('S3_URL')
@@ -38,9 +54,13 @@ if ($stream === false) {
     exit(1);
 }
 echo "stream opened.\n";
+$size = idct_example_content_length($stream);
+echo $size === null
+    ? "no Content-Length: the size is not checked.\n"
+    : "Content-Length: {$size} bytes.\n";
 
 idct_example_section('uploadStream to /data/example-07-from-s3.bin');
-$client->uploadStream($stream, '/data/example-07-from-s3.bin');
+$client->uploadStream($stream, '/data/example-07-from-s3.bin', expectedSize: $size);
 fclose($stream);
 echo "uploadStream returned.\n";
 
