@@ -442,7 +442,9 @@ bodies, in-memory buffers — use the stream variants:
 ```php
 // Upload from any PHP stream resource.
 $stream = fopen('http://my-s3-server:9000/bucket/key', 'rb');
-$client->uploadStream($stream, '/remote/from-s3.bin');
+// $size is the object's length in bytes: the response's Content-Length
+// header (as in examples/07-stream-from-s3.php) or the SDK's ContentLength.
+$client->uploadStream($stream, '/remote/from-s3.bin', expectedSize: $size);
 fclose($stream);
 
 // Download into any stream resource (returns bytes written).
@@ -451,6 +453,17 @@ $bytes = $client->downloadStream('/remote/source.bin', $sink);
 rewind($sink);
 // … now hand $sink to whatever consumer wants the bytes.
 ```
+
+Give `expectedSize:` for an HTTP or S3 source. PHP reports a normal end
+when the server closes the connection early, so without it the call
+returns normally with a cut-off file at the destination. A chunked body
+has no length to compare with.
+
+Pass `uploadStream()` a blocking stream. A non-blocking one gives an empty
+read when its next bytes have not arrived yet: the call then throws
+`TransferException` and is not retried. Call
+`stream_set_blocking($stream, true)` before the upload. With ext-ssh2
+1.6.1, this is needed for the stream of `ssh2_exec()`.
 
 `uploadStream` honours the atomic flag (writes to a partial, renames on
 success). Both methods accept an optional `ProgressListenerInterface`
@@ -475,7 +488,7 @@ stream.
 The plan's S3-from-AWS-SDK shape is the same as the HTTP `fopen` above
 once you've called `\Aws\S3\S3Client::getObject(...)->get('Body')->detach()`
 to get the underlying stream resource — no library-side AWS dependency
-needed.
+needed. The same result's `ContentLength` is the `expectedSize`.
 
 > **Verified by Behat:**
 > [`s3-stream.feature`](tests/functional/features/s3-stream.feature)

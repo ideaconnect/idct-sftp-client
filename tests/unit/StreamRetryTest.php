@@ -61,6 +61,9 @@ final class StreamRetryTest extends TestCase
 
     private const DOWNLOAD_COPY_FAILURE = 'Failed to copy remote stream to caller stream for: ';
 
+    private const NO_DATA_READY = 'The source stream has no data ready and is not at its end. '
+        . 'A non-blocking stream has to be switched with stream_set_blocking($stream, true) before the call.';
+
     private SftpFixture $fixture;
 
     /** @var Ssh2FunctionsInterface&MockObject */
@@ -331,6 +334,60 @@ final class StreamRetryTest extends TestCase
 
         self::assertSame(self::CONTENT, $this->fixture->readRemote(self::DESTINATION));
         self::assertSame(2, $this->attempts($progress));
+    }
+
+    /**
+     * What a non-blocking source has sent when the upload reads it, and the
+     * file that is at the destination before the call (null: none).
+     *
+     * @return iterable<string, array{string, string|null}>
+     */
+    public static function sourcesWithNoDataReady(): iterable
+    {
+        yield 'some bytes sent, then nothing more' => ['AAAABBBB', null];
+        yield 'nothing sent yet, an existing file at the destination' => ['', 'old content'];
+    }
+
+    /**
+     * A non-blocking stream gives an empty read when its next bytes have
+     * not arrived. The other end is still open here, so that read is not
+     * the end of the source (#115).
+     */
+    #[DataProvider('sourcesWithNoDataReady')]
+    public function testRefusesASourceWithNoDataReadyThatHasNotEnded(string $sent, ?string $existing): void
+    {
+        [$source, $peer] = $this->socketPair();
+        stream_set_blocking($source, false);
+        fwrite($peer, $sent);
+        if ($existing !== null) {
+            $this->fixture->writeRemote(self::DESTINATION, $existing);
+        }
+        $progress = new RecordingProgressListener();
+
+        $e = $this->uploadExpectingFailure($source, $progress);
+
+        self::assertSame(self::NO_DATA_READY, $e->getMessage());
+        self::assertSame(1, $this->attempts($progress));
+        self::assertCount(1, array_keys($progress->eventNames(), 'failed', true));
+        self::assertNotContains('completed', $progress->eventNames());
+        // No partial beside the destination, which is as it was.
+        self::assertSame(
+            $existing === null ? ['.', '..'] : ['.', '..', basename(self::DESTINATION)],
+            scandir($this->abs(\dirname(self::DESTINATION))),
+        );
+        self::assertSame($existing ?? false, $this->fixture->readRemote(self::DESTINATION));
+    }
+
+    public function testSendsANonBlockingSourceThatHasEnded(): void
+    {
+        $source = $this->unseekableSource('socket'); // all sent, the other end closed
+        stream_set_blocking($source, false);
+        $progress = new RecordingProgressListener();
+
+        $this->client()->uploadStream($source, self::DESTINATION, progress: $progress);
+
+        self::assertSame(self::CONTENT, $this->fixture->readRemote(self::DESTINATION));
+        self::assertSame(1, $this->attempts($progress));
     }
 
     // ─── downloadStream() ─────────────────────────────────────────────
