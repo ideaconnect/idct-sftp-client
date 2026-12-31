@@ -724,6 +724,12 @@
   request used to fail the leg before any scenario ran: 3 of the 10
   nightlies up to 2026-12-20 went red that way on unchanged code.
 
+* One more functional CI leg runs on Ubuntu 24.04, with libssh2 1.11.0.
+  The other legs moved to 1.11.1 with `ubuntu-latest` on 2026-11-09, so
+  no leg had an older release any more. Every functional leg now prints
+  the libssh2 it has loaded, and the new one fails if that is not 1.11.0
+  (#125).
+
 * `CredentialsTest::testDebugInfoRedactsSensitiveFields` now compares
   the whole `__debugInfo()` array instead of searching the `print_r()`
   dump for the passphrase `pp`. The dump also prints the two key file
