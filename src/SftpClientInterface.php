@@ -190,6 +190,15 @@ interface SftpClientInterface
      * cannot check, a credentials loader that throws) leaves the client as
      * it was.
      *
+     * @param int|null $timeoutSeconds Limit for the TCP connect of each
+     *     attempt, reconnects included. It does not cover the name lookup
+     *     before it, nor what comes after it: the SSH handshake, the login
+     *     and later calls. `null` (the default) and a negative value leave
+     *     it to PHP's `default_socket_timeout` (60 seconds unless
+     *     configured). The limit is set through that option, for the time
+     *     of the connect only. Where a script cannot change it
+     *     (`php_admin_value`, `ini_set()` disabled), its configured value
+     *     is the limit.
      * @param string|null $expectedFingerprint Pin the server's host key: the
      *     digest of its key blob in `$fingerprintAlgorithm`, checked before
      *     authentication starts. With {@see FingerprintEncoding::Hex}: 32, 40

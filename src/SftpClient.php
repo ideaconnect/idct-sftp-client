@@ -36,7 +36,6 @@ use IDCT\Networking\Ssh\Security\SecurityProfile;
 use IDCT\Networking\Ssh\Ssh2\Ssh2Functions;
 use IDCT\Networking\Ssh\Ssh2\Ssh2FunctionsInterface;
 use IDCT\Networking\Ssh\Transfer\StreamCopier;
-use IDCT\Networking\Ssh\Transfer\TcpProbe;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerAwareTrait;
 use Psr\Log\NullLogger;
@@ -149,7 +148,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
     private ?int $port = null;
 
     // ── stored connect arguments, used by lazy reconnect on retry ─────────
-    /** TCP probe timeout from the last connect(); `null` means no pre-probe. */
+    /** Limit for the TCP connect in seconds, from the last connect(); `null` leaves PHP's `default_socket_timeout`. */
     private ?int $timeoutSeconds = null;
 
     /** Limit for each request of the next session in seconds, see {@see setRequestTimeout()}; `null` means none. */
@@ -616,6 +615,7 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
         $credentials = $this->credentials;
         $host = $this->host;
         $port = $this->port;
+        $timeoutSeconds = $this->timeoutSeconds;
         $expectedFingerprint = $this->expectedFingerprint;
         $fingerprintFlags = $this->fingerprintFlags;
         $fingerprintEncoding = $this->fingerprintEncoding;
@@ -626,10 +626,6 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             throw new ConfigurationException('doConnect() called without a prepared connection scope; this is an internal invariant violation.');
         }
 
-        if ($this->timeoutSeconds !== null) {
-            TcpProbe::check($host, $port, $this->timeoutSeconds);
-        }
-
         $methods = $this->securityProfile?->toMethodsArray();
         if ($this->securityProfile === SecurityProfile::Legacy) {
             $this->log('notice', 'SSH SecurityProfile::Legacy in use — weak algorithms permitted', [
@@ -637,11 +633,24 @@ final class SftpClient implements SftpClientInterface, LoggerAwareInterface
             ]);
         }
 
-        $session = $this->ssh2->connect($host, $port, $methods);
+        // ext-ssh2 has no other way to limit its TCP connect, and a connection
+        // of our own to test the port is what OpenSSH penalises.
+        $previousTimeout = $timeoutSeconds !== null && $timeoutSeconds >= 0 && \function_exists('ini_set')
+            ? ini_set('default_socket_timeout', $timeoutSeconds)
+            : false;
+
+        try {
+            $session = $this->ssh2->connect($host, $port, $methods);
+        } finally {
+            if ($previousTimeout !== false) {
+                ini_set('default_socket_timeout', $previousTimeout);
+            }
+        }
         if ($session === false) {
             $this->log('error', 'SSH connect failed (transport)');
+            $limit = $previousTimeout === false ? '' : \sprintf(' (TCP connect timeout: %d s)', $timeoutSeconds);
 
-            throw new ConnectionException(\sprintf('Could not connect to %s:%d.', $host, $port));
+            throw new ConnectionException(\sprintf('Could not connect to %s:%d%s.', $host, $port, $limit));
         }
         if ($requestTimeout !== null) {
             $this->ssh2->setTimeout($session, $requestTimeout);

@@ -84,13 +84,12 @@ triage than miss a real issue.
   typed exceptions. This is the only `@`-suppressed boundary in the
   library — every call site above the adapter sees a real exception,
   never a silenced warning.
-- When the caller supplies `timeoutSeconds`, `connect()` runs a
-  TCP-level probe (`stream_socket_client()`) *before* initiating the
-  SSH handshake. A dead or firewalled peer is rejected quickly with a
-  `ConnectionException` instead of blocking the worker for the full
-  libssh2 default timeout (which can be minutes). The probe is
-  skipped when `timeoutSeconds` is unset, so legacy callers see no
-  behavioural change.
+- When the caller supplies `timeoutSeconds`, the TCP connect of each
+  attempt is given up after that many seconds with a
+  `ConnectionException`, so a dead or firewalled peer does not block the
+  worker for PHP's `default_socket_timeout` (60 seconds unless
+  configured), which is the limit without `timeoutSeconds`. The limit does
+  not cover the SSH handshake that follows.
 - Server identity verification happens via either an explicit pinned
   fingerprint (`expectedFingerprint` parameter — algorithm/encoding
   chosen by the caller) or an OpenSSH-format `known_hosts` file. With
@@ -192,9 +191,10 @@ safely."
   CI fixtures and unsafe for production. Catch
   `HostKeyVerificationException` before `ConnectionException` and alert
   on it: the server showed a host key you do not trust.
-- **Set `timeoutSeconds`.** Default libssh2 timeouts are minutes; in a
-  worker pool that's a denial-of-service vector. 10 – 30 s is
-  reasonable for most workloads.
+- **Set `timeoutSeconds`.** Without it every attempt to reach a host
+  that does not answer takes PHP's `default_socket_timeout`, 60 seconds
+  unless configured; in a worker pool that's a denial-of-service vector.
+  10 – 30 s is reasonable for most workloads.
 - **Set `SecurityProfile::Modern`** for greenfield deployments. The
   default leaves algorithm negotiation to libssh2; `Modern` removes
   the legacy ciphers from the menu entirely.

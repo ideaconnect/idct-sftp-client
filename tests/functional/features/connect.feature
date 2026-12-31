@@ -26,3 +26,11 @@ Feature: Connecting to an SFTP server
   Scenario: Pinning the server's real SHA-256 fingerprint with the default algorithm
     When I connect pinning the server's SHA-256 host key fingerprint with the default algorithm
     Then the connection succeeds if ext-ssh2 has SHA-256 fingerprints, and otherwise asks for ext-ssh2 1.6.1
+
+  Scenario: Many short sessions in a row with a connect timeout are all let in
+    # OpenSSH 9.8+ counts a connection without a login (1 second each) and
+    # refuses the address once more than 15 seconds have added up. A red run
+    # leaves the address refused for about 15 seconds, so scenarios after it
+    # can fail too.
+    When I open and close 30 sessions in a row with a connect timeout of 5 seconds
+    Then the connection succeeds
