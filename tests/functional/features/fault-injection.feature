@@ -52,6 +52,46 @@ Feature: Behaviour under controlled network faults
     And the client retried at least 3 times
     And the remote file "/data/away.txt" contains "after-the-outage"
 
+  Scenario: An upload arrives although the server goes silent in the middle of it
+    # No byte comes back any more and the connection stays open, as with a
+    # frozen server. Only the request timeout ends the wait.
+    Given the client gives up a request after 2 seconds
+    And I have a local file "frozen.bin" of 3000000 random bytes
+    And the server behind "sftp-fault" goes silent in the middle of the upload and is back at the first retry
+    When I upload "frozen.bin" to "/data/frozen.bin" with the listener
+    Then no error is reported
+    And the upload went on after the silence, and took less than 15 seconds
+    When I download "/data/frozen.bin" to "back.bin"
+    Then the local files "frozen.bin" and "back.bin" are the same
+
+  Scenario: A late answer is not taken for the answer to a later request
+    # libssh2 gives it to the next request of the same kind: without the
+    # client's own check, the second stat returns the size of the first file.
+    Given the remote file "/data/one.txt" already contains "1"
+    And the remote file "/data/two.txt" already contains "22222"
+    And I have a local file "after.txt" containing "after-the-silence"
+    And the client gives up a request after 2 seconds
+    When the answer to a stat of "/data/one.txt" comes late over "sftp-fault"
+    Then a stat of "/data/two.txt" is an error until the client has a new session
+    When I upload "after.txt" to "/data/after.txt"
+    Then no error is reported
+    And the remote file "/data/after.txt" contains "after-the-silence"
+    When I stat "/data/two.txt"
+    Then the stat result reports size 5
+
+  Scenario: A slow line is not taken for a silent server
+    # A packet needs about half a second here. The download has no retry, so
+    # one request that is given up too early fails it.
+    Given I have a local file "slow.bin" of 262144 random bytes
+    And I upload "slow.bin" to "/data/slow.bin"
+    And the client gives up a request after 1 second
+    And I install a NoRetryPolicy on the client
+    And a 65536-byte-per-second bandwidth toxic is added to "sftp-fault"
+    When I download "/data/slow.bin" to "back.bin"
+    Then no error is reported
+    And the download took at least 3 seconds
+    And the local files "slow.bin" and "back.bin" are the same
+
   Scenario: downloadDirectory reconnects when the session dropped before the call
     Given I have a local directory "blip-tree" with files:
       | path      | contents |

@@ -57,6 +57,8 @@ $transientConnect = new class (new Ssh2Functions()) implements Ssh2FunctionsInte
         return $this->inner->connect($host, $port, $methods, $callbacks);
     }
 
+    public function supportsTimeout(): bool { return $this->inner->supportsTimeout(); }
+    public function setTimeout(mixed $session, int $seconds): void { $this->inner->setTimeout($session, $seconds); }
     public function sftpRename(mixed $sftp, string $from, string $to): bool
     { return $this->inner->sftpRename($sftp, $from, $to); }
     public function fingerprintFlags(FingerprintAlgorithm $algorithm, FingerprintEncoding $encoding): ?int

@@ -39,6 +39,24 @@ final class Ssh2Functions implements Ssh2FunctionsInterface
     }
 
     /** {@inheritDoc} */
+    public function supportsTimeout(): bool
+    {
+        return \function_exists('ssh2_set_timeout');
+    }
+
+    /** {@inheritDoc} */
+    public function setTimeout(mixed $session, int $seconds): void
+    {
+        // The guard is for PHPStan too: whether the function is known there
+        // depends on the ext-ssh2 it runs with.
+        if (\function_exists('ssh2_set_timeout')) {
+            // One more: libssh2 compares whole seconds of the clock, so a
+            // wait can end up to a second before the limit it was given.
+            ssh2_set_timeout($session, $seconds + 1);
+        }
+    }
+
+    /** {@inheritDoc} */
     public function fingerprintFlags(FingerprintAlgorithm $algorithm, FingerprintEncoding $encoding): ?int
     {
         // ext-ssh2 before 1.6.1 has no SHA-256 flag: there, the bit

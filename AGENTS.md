@@ -55,7 +55,7 @@ typed exceptions, PHP 8.2+, `ext-ssh2 >= 1.4`, full test coverage —
 documented in the 1.0.0 notes of [CHANGELOG.md](CHANGELOG.md), section
 [Original modernization pass (2026-05-17)](CHANGELOG.md#original-modernization-pass-2026-05-17).
 
-### Four reality checks worth knowing before touching the ext-ssh2 layer
+### Five reality checks worth knowing before touching the ext-ssh2 layer
 
 These bit during the 1.0 rewrite. Read before changing
 [`src/Ssh2/Ssh2Functions.php`](src/Ssh2/Ssh2Functions.php) or
@@ -83,6 +83,14 @@ These bit during the 1.0 rewrite. Read before changing
    starts in `/home/tester` rather than `/` (relative remote paths
    resolve against it). Lives at
    `tests/functional/fixtures/sftp.d/chown.sh`.
+5. **A request that libssh2 gave up is still pending.** After
+   `ssh2_set_timeout()`'s limit the next request of the same kind is not
+   sent: it gets the late answer of the one before, so a `stat()` returns
+   another file's size. Every request `SftpClient` makes over a session
+   (the `sftp*` and `scp*` adapter calls, and stream calls on
+   `ssh2.sftp://` paths) goes through `SftpClient::ask()` or `copy()` for
+   that reason, one request per call. A new public method belongs in
+   `RequestTimeoutTest::calls()` too.
 
 ## Running things locally
 

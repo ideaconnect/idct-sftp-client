@@ -637,6 +637,38 @@
     shows that the file is cut off. A size mismatch is a
     `TransferException`; the docblock said `ConfigurationException`.
 
+### Improvements
+
+* `SftpClient::setRequestTimeout()` ends the wait for a server that stops
+  answering while its connection stays open (#116). Every call blocked
+  without end there: `connect()`'s `timeoutSeconds` covers only the TCP
+  connect, and the retry policy saw no failure. With a limit set the
+  request fails, and a retried call goes on over a new session.
+  - Who sees a change: only callers that use it. The default, `null`, waits
+    without end as before. A limit needs ext-ssh2 1.5.0 or later
+    (`ssh2_set_timeout()`). With an older one the setter throws
+    `ConfigurationException`, and the library's floor stays at 1.4.
+  - The limit is for each request, not for a whole call, and a call can
+    take several times the value before it ends. The README names 10
+    seconds as the lowest value for a slow line.
+  - After a request without an answer the session counts as dropped, and
+    nothing is asked over it any more, also when the server comes back.
+    libssh2 gives a late answer to the next request of the same kind:
+    `stat()` would return the size of the file asked for before, and
+    `remove()` would report a file as deleted that is still there.
+  - A login without an answer is an `AuthenticationException` with a message
+    of its own. It is not retried, and the `AuthFailureRateLimiter` counts
+    it.
+  - With a limit set, a recursive `makeDirectory()` sends the request for
+    each level by itself. ext-ssh2 returns only the last answer.
+  - The SSH handshake inside `connect()` and the output of
+    `ShellSumRemoteHasher`'s command still have no limit.
+  - `setRequestTimeout()` and `getRequestTimeout()` are on the class, not on
+    `SftpClientInterface`. `Ssh2FunctionsInterface` (internal, see
+    [COMPATIBILITY.md](COMPATIBILITY.md)) has two new methods,
+    `supportsTimeout()` and `setTimeout()`: a custom implementation of that
+    test seam needs them, as `examples/04-retry-policy.php` shows.
+
 ### Testing & CI
 
 * Unit suite: `ConnectKnownHostsTest` pins the flags `HostKeyVerifier`
@@ -674,6 +706,13 @@
 * Functional suite: `fault-injection.feature` uploads a file while the
   proxy refuses the first two reconnects. A step enables the proxy again
   at the client's third retry (#84).
+
+* Functional suite: `fault-injection.feature` has three scenarios with a
+  request timeout. An upload arrives although the server goes silent in the
+  middle of it, a late answer to one `stat()` is not returned by the next
+  one, and a slow line is not taken for a silent server. With an ext-ssh2
+  before 1.5.0 they check that the setter refuses the value, and go on over
+  a healthy line (#116).
 
 * Functional CI legs pull the fixture images before starting them, one
   image at a time with up to four attempts 10, 30 and 60 s apart

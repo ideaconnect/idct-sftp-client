@@ -12,9 +12,9 @@ use IDCT\Networking\Ssh\HostKey\FingerprintEncoding;
  *
  * Lets the rest of the library call typed methods, and lets unit tests mock
  * every call without loading ext-ssh2. Implementations must NOT add behaviour
- * beyond one-to-one delegation to the underlying ssh2_* function. The two
- * exceptions only translate to ext-ssh2's own values: {@see fingerprintFlags()}
- * and {@see sftpStreamUri()}.
+ * beyond one-to-one delegation to the underlying ssh2_* function. The three
+ * exceptions only translate to ext-ssh2's own values: {@see fingerprintFlags()},
+ * {@see setTimeout()} and {@see sftpStreamUri()}.
  *
  * ## A note on session/sftp handle types
  *
@@ -46,6 +46,18 @@ interface Ssh2FunctionsInterface
      * @return resource|false
      */
     public function connect(string $host, int $port, ?array $methods = null, ?array $callbacks = null): mixed;
+
+    /** Whether the loaded ext-ssh2 has `ssh2_set_timeout()`, new in 1.5.0. {@see setTimeout()} needs it. */
+    public function supportsTimeout(): bool;
+
+    /**
+     * From now on a request on `$session` that gets no answer fails, like a
+     * refused one: after `$seconds` at the earliest, and about a second later
+     * at the latest.
+     *
+     * @param resource $session
+     */
+    public function setTimeout(mixed $session, int $seconds): void;
 
     /**
      * The `$flags` argument of `ssh2_fingerprint()` for an algorithm and an

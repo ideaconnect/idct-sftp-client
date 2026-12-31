@@ -137,6 +137,12 @@ first release with `SSH2_FINGERPRINT_SHA256`. With an older ext-ssh2,
 `connect()` refuses a SHA-256 pin with `ConfigurationException`; the
 floor stays at 1.4, and SHA-1 and MD5 pins work on every release.
 
+A request timeout (`SftpClient::setRequestTimeout()`) needs ext-ssh2 >=
+1.5.0, the first release with `ssh2_set_timeout()`. With an older
+ext-ssh2 the setter refuses every value but `null` with
+`ConfigurationException`, and a call waits without end for a server that
+does not answer, as it does on every release without a request timeout.
+
 ## PHP version floor
 
 Same rule as `ext-ssh2`: the `php` constraint in `composer.json` is
